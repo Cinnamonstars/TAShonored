@@ -66,3 +66,37 @@ Try adding it to the panel:
    three `int32` (pitch, yaw, roll, where 65536 = 360°).
 3. Read it in `ReadPlayer()` (note: it's a *different* base pointer than the player).
 4. Print it in `DrawPanel()` in `overlay.cpp`, rebuild, test. Does it change when you look around?
+   (Tip: `sdk.txt` from section 3 now tells you what the camera object's fields are called.)
+
+## 3. The engine's own map of memory (reflection)
+
+UE3 keeps two big tables in memory while the game runs:
+- **GNames**: every name the engine knows ("None", "Actor", "m_Mana", ...), as a numbered list.
+- **GObjects**: every live object. That includes every *class* and every *field* of every class,
+  because in Unreal those are objects too.
+
+A field object (a `UProperty`) knows its own name, its type and its **offset**: where it sits inside
+the objects of its class. Walk a class's field list and you get a complete, labelled map of its
+memory. That's what "SDK dumps" for Unreal games are.
+
+How we found them (`tools/probe`, reading the game from outside, read-only):
+1. Names are registered in a fixed order at startup: 0 = "None", 1 = "ByteProperty", ... So we
+   scanned the exe's data for an array whose first entries point at those strings → GNames.
+2. Every object stores its own index in GObjects, so we looked for an array where `object[i]`
+   contains `i` at a fixed spot → GObjects, plus the spot where each object keeps its name.
+3. For the rest of the layout we used anchors we already knew: the field named `m_Mana` must
+   contain `0xA58` somewhere (D-Trainer's offset), and `Actor.Location` must contain `0xC4`. Both
+   showed up at +0x5C, so that's where a field stores its offset.
+4. Then `dump_sdk.py` walks every class and writes all fields with offsets: 3,918 classes and
+   structs. It confirmed position, velocity and health too.
+
+### How mana regen works
+
+We recorded mana at 50 Hz while blinking (`record_regen.py`):
+- Every cast resets a **3 s countdown** and queues **20 mana** of regen (`m_ManaRegenAmount`).
+- When the countdown reaches 0, regen adds **+1 mana every 0.1 s** until the 20 are back.
+- So regen only ever gives back 20 per "last cast". Three quick blinks from 80 → 20 only regen to 40.
+  Spacing casts at least 5 s apart (3 s delay + 2 s refill) gets the full 20 back after each one.
+
+The tool now shows the exact value, the queued regen on the bar, when regen starts and finishes,
+and a 12-second graph.

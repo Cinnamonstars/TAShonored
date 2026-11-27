@@ -11,18 +11,43 @@ namespace {
 
 // Addresses for each supported version. "Module-relative" means: add the address
 // where Dishonored.exe is loaded (always 0x400000, the exe has no ASLR) to get
-// the real address. Sources: MrWalrus' D-Trainer (memoryLibrary.ini) and
-// fatalis' LiveSplit.Dishonored, which agree with each other.
+// the real address. The player pointer comes from MrWalrus' D-Trainer and fatalis'
+// LiveSplit.Dishonored; the field offsets come from the game's own reflection data
+// (see docs/devlog.md, section 3) and are named after the UnrealScript fields.
 struct Offsets {
-    uint32_t playerPtr;  // module-relative static pointer -> player pawn
-    uint32_t position;   // pawn + offset -> Vec3
-    uint32_t velocity;   // pawn + offset -> Vec3
-    uint32_t health;     // pawn + offset -> int32
-    uint32_t mana;       // pawn + offset -> int32
+    uint32_t playerPtr;          // module-relative static pointer -> DishonoredPlayerPawn
+    uint32_t location;           // Actor.Location (Vector)
+    uint32_t velocity;           // Actor.Velocity (Vector)
+    uint32_t health;             // Pawn.Health (int)
+    uint32_t mana;               // DishonoredPlayerPawn.m_Mana (int)
+    uint32_t manaMax;            // DishonoredPlayerPawn.m_ManaMax (int)
+    uint32_t regenCountdown;     // DishonoredPlayerPawn.m_fManaRegenCountDown (float)
+    uint32_t regenRemaining;     // DishonoredPlayerPawn.m_ManaRegenAmount (int)
+    uint32_t regenFlags;         // bitfield holding m_bManaRegenIsInProgress
+    uint32_t regenInProgressBit;
+    uint32_t blinkPower;         // DishonoredPlayerPawn.m_pBlinkPower (pointer)
+    uint32_t blinkFlags;         // Blink component bitfield holding m_bActive
+    uint32_t blinkActiveBit;
+    uint32_t blinkTimer;         // Blink component m_fCooldownTimer (float)
 };
 
 constexpr uint32_t kImageSize12 = 0x01160000;  // SizeOfImage of the 1.2 exe
-constexpr Offsets kOffsets12{0xFCCBDC, 0xC4, 0x1B4, 0x344, 0xA58};
+constexpr Offsets kOffsets12{
+    .playerPtr = 0xFCCBDC,
+    .location = 0xC4,
+    .velocity = 0x1B4,
+    .health = 0x344,
+    .mana = 0xA58,
+    .manaMax = 0xA5C,
+    .regenCountdown = 0xFC4,
+    .regenRemaining = 0xFC8,
+    .regenFlags = 0x8A0,
+    .regenInProgressBit = 0x100,
+    .blinkPower = 0xAA0,
+    .blinkFlags = 0xA0,
+    .blinkActiveBit = 0x1,
+    .blinkTimer = 0x138,
+};
 
 Version g_version = Version::Unknown;
 const Offsets* g_offsets = nullptr;
@@ -82,11 +107,23 @@ PlayerSnapshot ReadPlayer() {
     if (!Read(g_base + g_offsets->playerPtr, pawn) || pawn == 0) return s;
     s.pawn = pawn;
 
-    bool ok = Read(pawn + g_offsets->position, s.position) &&
-              Read(pawn + g_offsets->velocity, s.velocity) &&
-              Read(pawn + g_offsets->health, s.health) &&
-              Read(pawn + g_offsets->mana, s.mana);
-    s.valid = ok;
+    const Offsets& o = *g_offsets;
+    uint32_t regenFlags = 0;
+    bool ok = Read(pawn + o.location, s.position) && Read(pawn + o.velocity, s.velocity) &&
+              Read(pawn + o.health, s.health) && Read(pawn + o.mana, s.mana) &&
+              Read(pawn + o.manaMax, s.manaMax) && Read(pawn + o.regenCountdown, s.regenCountdown) &&
+              Read(pawn + o.regenRemaining, s.regenRemaining) && Read(pawn + o.regenFlags, regenFlags);
+    if (!ok) return s;
+    s.regenInProgress = (regenFlags & o.regenInProgressBit) != 0;
+
+    uintptr_t blink = 0;
+    uint32_t blinkFlags = 0;
+    if (Read(pawn + o.blinkPower, blink) && blink != 0 && Read(blink + o.blinkFlags, blinkFlags) &&
+        Read(blink + o.blinkTimer, s.blinkTimer)) {
+        s.hasBlink = true;
+        s.blinkActive = (blinkFlags & o.blinkActiveBit) != 0;
+    }
+    s.valid = true;
     return s;
 }
 

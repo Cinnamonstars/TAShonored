@@ -10,8 +10,13 @@ path trails, position save/load and input recording.
 
 ## Status
 
-Milestone 1 (in testing): overlay, game version detection (1.2), position, velocity, speed,
-health and mana readouts.
+- **Milestone 1 (done):** overlay, game version detection (1.2), position, velocity, speed, health.
+- **Milestone 2 (in testing):** mana tracking. Exact mana, the queued regen on the bar, when regen
+  starts and finishes, blink state, and a 12-second mana graph.
+
+Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
++1 every 0.1 s until those 20 are back. Only the last cast counts, so quick chains of blinks
+regen just 20 in total.
 
 ## Using it
 

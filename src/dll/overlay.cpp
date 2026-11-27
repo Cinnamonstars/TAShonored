@@ -8,8 +8,10 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 
 #include "game.h"
 #include "log.h"
@@ -108,6 +110,128 @@ void UpdateFrameTime() {
     g_frameMsSmoothed = g_frameMsSmoothed == 0.0 ? ms : g_frameMsSmoothed * 0.95 + ms * 0.05;
 }
 
+double NowSeconds() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return double(now.QuadPart) / double(g_qpcFrequency.QuadPart);
+}
+
+// --- Mana history for the graph: one sample every 20 ms, last 12 seconds ---
+struct ManaSample {
+    float mana;
+    float target;  // where regen will take mana
+};
+constexpr int kHistorySamples = 600;
+constexpr double kHistoryInterval = 0.02;
+std::array<ManaSample, kHistorySamples> g_history{};
+int g_historyHead = 0;  // next slot to write
+int g_historyCount = 0;
+double g_lastSampleTime = 0.0;
+
+void RecordHistory(const game::PlayerSnapshot& p) {
+    if (!p.valid) {
+        g_lastSampleTime = 0.0;  // resume cleanly after a loading screen
+        return;
+    }
+    double now = NowSeconds();
+    if (g_lastSampleTime == 0.0) g_lastSampleTime = now - kHistoryInterval;
+    // Push one sample per elapsed interval, so the time axis stays correct even at 2.5 fps.
+    int pushed = 0;
+    while (now - g_lastSampleTime >= kHistoryInterval && pushed < kHistorySamples) {
+        g_history[g_historyHead] = {float(p.mana), float(p.RegenTarget())};
+        g_historyHead = (g_historyHead + 1) % kHistorySamples;
+        g_historyCount = std::min(g_historyCount + 1, kHistorySamples);
+        g_lastSampleTime += kHistoryInterval;
+        ++pushed;
+    }
+    if (pushed == kHistorySamples) g_lastSampleTime = now;
+}
+
+constexpr ImU32 kManaColor = IM_COL32(70, 150, 255, 255);
+constexpr ImU32 kRegenColor = IM_COL32(120, 170, 255, 110);
+constexpr ImU32 kTickColor = IM_COL32(0, 0, 0, 200);
+constexpr ImU32 kFrameColor = IM_COL32(255, 255, 255, 90);
+constexpr ImU32 kBackgroundColor = IM_COL32(15, 15, 25, 220);
+
+// Our own mana bar: exact value, queued regen in a lighter color, a tick every 20 (one blink).
+void DrawManaBar(const game::PlayerSnapshot& p, float width) {
+    float height = ImGui::GetFontSize() * 1.4f;
+    float maxMana = p.manaMax > 0 ? float(p.manaMax) : 100.0f;
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, height));  // reserve the space in the window layout
+    auto x = [&](float m) { return pos.x + width * std::clamp(m / maxMana, 0.0f, 1.0f); };
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), kBackgroundColor);
+    if (p.regenRemaining > 0) {
+        draw->AddRectFilled(ImVec2(x(float(p.mana)), pos.y), ImVec2(x(float(p.RegenTarget())), pos.y + height),
+                            kRegenColor);
+    }
+    draw->AddRectFilled(pos, ImVec2(x(float(p.mana)), pos.y + height), kManaColor);
+    for (int m = game::kBlinkManaCost; m < int(maxMana); m += game::kBlinkManaCost) {
+        draw->AddLine(ImVec2(x(float(m)), pos.y), ImVec2(x(float(m)), pos.y + height), kTickColor, 2.0f);
+    }
+    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), kFrameColor);
+
+    char label[32];
+    snprintf(label, sizeof(label), "%d / %d", p.mana, p.manaMax);
+    ImVec2 textSize = ImGui::CalcTextSize(label);
+    draw->AddText(ImVec2(pos.x + (width - textSize.x) * 0.5f, pos.y + (height - textSize.y) * 0.5f),
+                  IM_COL32_WHITE, label);
+}
+
+// Mana (solid) and regen target (faint) over the last 12 seconds, newest on the right.
+void DrawManaGraph(float maxMana, float width) {
+    float height = ImGui::GetFontSize() * 4.0f;
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, height));
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), kBackgroundColor);
+    for (int m = game::kBlinkManaCost; m < int(maxMana); m += game::kBlinkManaCost) {
+        float y = pos.y + height - height * float(m) / maxMana;
+        draw->AddLine(ImVec2(pos.x, y), ImVec2(pos.x + width, y), IM_COL32(255, 255, 255, 25));
+    }
+    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), kFrameColor);
+    if (g_historyCount < 2) return;
+
+    static std::array<ImVec2, kHistorySamples> manaLine, targetLine;
+    int first = kHistorySamples - g_historyCount;  // empty space on the left until the buffer fills
+    for (int i = 0; i < g_historyCount; ++i) {
+        const ManaSample& s = g_history[(g_historyHead - g_historyCount + i + kHistorySamples) % kHistorySamples];
+        float px = pos.x + width * float(first + i) / float(kHistorySamples - 1);
+        manaLine[i] = ImVec2(px, pos.y + height - height * std::clamp(s.mana / maxMana, 0.0f, 1.0f));
+        targetLine[i] = ImVec2(px, pos.y + height - height * std::clamp(s.target / maxMana, 0.0f, 1.0f));
+    }
+    draw->AddPolyline(targetLine.data(), g_historyCount, kRegenColor, ImDrawFlags_None, 1.5f);
+    draw->AddPolyline(manaLine.data(), g_historyCount, kManaColor, ImDrawFlags_None, 2.0f);
+}
+
+void DrawManaSection(const game::PlayerSnapshot& p) {
+    float width = ImGui::GetFontSize() * 26.0f;
+    DrawManaBar(p, width);
+    ImGui::Text("Blinks available: %d", p.mana / game::kBlinkManaCost);
+    if (p.regenRemaining > 0) {
+        if (p.regenInProgress) {
+            ImGui::Text("Regen  +%d -> %d, done in %.2f s", p.regenRemaining, p.RegenTarget(),
+                        p.SecondsToRegenTarget());
+        } else {
+            ImGui::Text("Regen  starts in %.2f s  (+%d -> %d, done in %.2f s)", std::max(0.0f, p.regenCountdown),
+                        p.regenRemaining, p.RegenTarget(), p.SecondsToRegenTarget());
+        }
+    } else {
+        ImGui::TextDisabled("Regen  idle");
+    }
+    if (!p.hasBlink) {
+        ImGui::TextDisabled("Blink  not unlocked");
+    } else if (p.blinkActive) {
+        ImGui::Text("Blink  active %.2f s", p.blinkTimer);
+    } else {
+        ImGui::TextDisabled("Blink  idle");
+    }
+    DrawManaGraph(p.manaMax > 0 ? float(p.manaMax) : 100.0f, width);
+    ImGui::TextDisabled("mana over the last 12 s (faint = regen target)");
+}
+
 // Always visible, even with the panel hidden, so footage recorded with the tool
 // loaded can never be mistaken for a legitimate run.
 void DrawWatermark() {
@@ -122,7 +246,7 @@ void DrawWatermark() {
     draw->AddText(pos, IM_COL32(255, 196, 64, 255), text);
 }
 
-void DrawPanel() {
+void DrawPanel(const game::PlayerSnapshot& p) {
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                                    ImGuiWindowFlags_NoNav;
@@ -137,7 +261,6 @@ void DrawPanel() {
                                game::ImageSize());
             ImGui::TextUnformatted("Readouts need patch 1.2. The overlay itself works.");
         } else {
-            game::PlayerSnapshot p = game::ReadPlayer();
             if (!p.valid) {
                 ImGui::TextDisabled("No player (menu / loading)");
             } else {
@@ -150,9 +273,10 @@ void DrawPanel() {
                 ImGui::Text("Vel   %10.2f %10.2f %10.2f", p.velocity.x, p.velocity.y, p.velocity.z);
                 ImGui::Text("Speed %10.1f   horizontal %8.1f", total, horizontal);
 
-                ImGui::SeparatorText("Health / Mana");
-                ImGui::Text("Health %4d", p.health);
-                ImGui::Text("Mana   %4d   (%d blinks)", p.mana, p.mana / 20);
+                ImGui::Text("Health %d", p.health);
+
+                ImGui::SeparatorText("Mana");
+                DrawManaSection(p);
                 ImGui::TextDisabled("pawn 0x%08X", static_cast<unsigned>(p.pawn));
             }
         }
@@ -174,9 +298,14 @@ void RenderFrame(IDirect3DDevice9* device) {
     // and scale text up on screens taller than 1080p.
     ImGui::GetIO().DisplaySize = ImVec2(float(desc.Width), float(desc.Height));
     ImGui::GetStyle().FontScaleMain = std::max(1.0f, float(desc.Height) / 1080.0f);
+    // Read the player once per frame; the history keeps recording while the panel is hidden.
+    game::PlayerSnapshot player;
+    if (game::GetVersion() != game::Version::Unknown) player = game::ReadPlayer();
+    RecordHistory(player);
+
     ImGui::NewFrame();
     DrawWatermark();
-    if (g_panelVisible) DrawPanel();
+    if (g_panelVisible) DrawPanel(player);
     ImGui::EndFrame();
     ImGui::Render();
 
