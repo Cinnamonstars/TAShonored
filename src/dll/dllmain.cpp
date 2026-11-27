@@ -3,9 +3,11 @@
 #include <MinHook.h>
 
 #include "game.h"
+#include "hotkeys.h"
 #include "log.h"
 #include "overlay.h"
 #include "render_hook.h"
+#include "time_control.h"
 
 // ENTRY POINT
 // When TAShonoredLoader injects this DLL, Windows calls DllMain inside
@@ -17,8 +19,9 @@ namespace {
 HMODULE g_self = nullptr;
 
 DWORD WINAPI MainThread(LPVOID) {
-    tas::log::Init(g_self);
+    tas::log::Init();
     LOG("TAShonored %s loaded", TASHONORED_VERSION);
+    tas::hotkeys::LoadSettings();
     tas::game::Init();
 
     if (MH_Initialize() != MH_OK) {
@@ -33,14 +36,24 @@ DWORD WINAPI MainThread(LPVOID) {
         FreeLibraryAndExitThread(g_self, 1);
     }
 
-    while (!tas::overlay::UnloadRequested()) Sleep(50);
+    tas::timectl::Install();  // optional: the overlay still works if this fails
+
+    // This thread handles hotkeys from here on. It's independent of the game's
+    // frames, so hotkeys keep working while the game is paused.
+    while (!tas::overlay::UnloadRequested()) {
+        tas::hotkeys::Poll();
+        tas::timectl::Tick();
+        Sleep(5);
+    }
 
     // Clean unload, in this order:
-    // 1. tear down ImGui on the render thread (D3D9 isn't thread-safe),
-    // 2. remove our hooks so the game stops calling into this DLL,
-    // 3. wait for any call still running inside our code to return,
-    // 4. unload the DLL. After this you can rebuild and inject again
+    // 1. back to normal speed and unpause, so the game draws frames again,
+    // 2. tear down ImGui on the render thread (D3D9 isn't thread-safe),
+    // 3. remove our hooks so the game stops calling into this DLL,
+    // 4. wait for any call still running inside our code to return,
+    // 5. unload the DLL. After this you can rebuild and inject again
     //    without restarting the game.
+    tas::timectl::Shutdown();
     if (!tas::overlay::ShutdownOnRenderThread(2000)) {
         LOG("Render thread didn't respond (game minimized?), skipping overlay teardown");
     }

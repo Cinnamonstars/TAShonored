@@ -8,7 +8,9 @@ live in `CLAUDE.local.md` (not committed).
 - 32-bit only (Dishonored.exe is x86). CMake presets: `cmake --preset x86`, then
   `cmake --build --preset release`.
 - Output: `build/x86/bin/Release/TAShonored.dll` + `TAShonoredLoader.exe`.
-- If the link fails with "cannot open file", the DLL is still loaded in the game: unload it with Ctrl+End first.
+- The loader injects a copy (`%LOCALAPPDATA%\TAShonored\bin\TAShonored-<ticks>.dll`), so rebuilding
+  works while the game runs. A link error "cannot open file" on the loader exe means a loader window is still open.
+- Runtime files live in `%LOCALAPPDATA%\TAShonored\`: `TAShonored.log`, and `layout.ini` (ImGui window positions).
 
 ## Architecture
 
@@ -18,8 +20,18 @@ live in `CLAUDE.local.md` (not committed).
   (ImGui teardown on the render thread, then disable hooks, wait idle, FreeLibraryAndExitThread).
 - `src/dll/render_hook.cpp`: hooks IDirect3DDevice9::Present (vtable 17) and Reset (16) using
   the dummy-device vtable trick + MinHook.
-- `src/dll/overlay.cpp`: Dear ImGui overlay; non-interactive (NoInputs) for now; hotkeys are
-  polled with GetAsyncKeyState only while the game window is focused. The player is read once per frame.
+- `src/dll/overlay.cpp`: Dear ImGui overlay, non-interactive (NoInputs) except in layout mode
+  (Ctrl+Insert). There, the cursor comes from GetCursorPos scaled to the back buffer, and the middle
+  mouse button acts as ImGui's left button. The player is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call sees the
+  scaled clock.
+- `src/dll/time_control.cpp`: hooks QPC/timeGetTime/GetTickCount and returns a rebased virtual
+  clock (speed presets 100…2%). Pause = speed 0, applied after the next Present. Step = speed 1
+  until the next Present. `RealSeconds()` uses the trampoline. Overlay FPS shows game and real fps.
+- `src/dll/hotkeys.cpp`: all hotkeys, polled every 5 ms on the DLL's main thread (works while
+  paused) and only while the game window is focused. They are configurable in
+  `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; modifiers must match
+  exactly). Defaults: Insert panel, Ctrl+Insert move, PgUp/PgDn speed, Home 100%, End pause,
+  Delete step (hold = repeat), Ctrl+End unload. The overlay shows the labels from the settings file.
 - `src/dll/game.cpp`: version detection by SizeOfImage; per-version offsets; SEH-guarded reads.
 - `tools/UpkDump` (C#): unpacks LZO-compressed UE3 packages and decompiles UnrealScript (UELib).
 - `tools/probe` (Python): external read-only probes. They find GNames/GObjects, work out the object

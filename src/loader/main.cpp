@@ -11,6 +11,9 @@
 //
 // Nothing in the game folder is modified. Close the game (or press Ctrl+End
 // in-game) and the tool is gone.
+//
+// We inject a *copy* of the DLL (in %LOCALAPPDATA%\TAShonored\bin\). Windows locks a
+// loaded DLL file; with a copy, TAShonored.dll can be rebuilt while the game runs.
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -36,19 +39,51 @@ DWORD FindProcess(const wchar_t* exeName) {
     return pid;
 }
 
-bool IsModuleLoaded(DWORD pid, const wchar_t* moduleName) {
+// True if any module whose name starts with `prefix` is loaded (our copies are TAShonored-<n>.dll).
+bool IsModuleLoaded(DWORD pid, const wchar_t* prefix) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snapshot == INVALID_HANDLE_VALUE) return false;
     bool found = false;
     MODULEENTRY32W entry{sizeof(entry)};
     for (BOOL ok = Module32FirstW(snapshot, &entry); ok; ok = Module32NextW(snapshot, &entry)) {
-        if (_wcsicmp(entry.szModule, moduleName) == 0) {
+        if (_wcsnicmp(entry.szModule, prefix, wcslen(prefix)) == 0) {
             found = true;
             break;
         }
     }
     CloseHandle(snapshot);
     return found;
+}
+
+std::wstring DataDir() {
+    wchar_t base[MAX_PATH]{};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH)) GetTempPathW(MAX_PATH, base);
+    std::wstring dir = std::wstring(base) + L"\\TAShonored";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+// Copies the DLL to %LOCALAPPDATA%\TAShonored\bin\TAShonored-<time>.dll and deletes older
+// copies that are no longer in use. Returns the copy's path, or an empty string on failure.
+std::wstring MakeInjectableCopy(const std::wstring& dllPath) {
+    std::wstring binDir = DataDir() + L"\\bin";
+    CreateDirectoryW(binDir.c_str(), nullptr);
+
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((binDir + L"\\TAShonored-*.dll").c_str(), &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW((binDir + L"\\" + found.cFileName).c_str());  // fails harmlessly if still loaded
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+
+    std::wstring copy = binDir + L"\\TAShonored-" + std::to_wstring(GetTickCount64()) + L".dll";
+    if (!CopyFileW(dllPath.c_str(), copy.c_str(), FALSE)) {
+        wprintf(L"Could not copy the DLL to %ls (error %lu).\n", copy.c_str(), GetLastError());
+        return {};
+    }
+    return copy;
 }
 
 struct WindowSearch {
@@ -147,14 +182,17 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(2000);
     }
 
-    if (IsModuleLoaded(pid, L"TAShonored.dll")) {
+    if (IsModuleLoaded(pid, L"TAShonored")) {
         wprintf(L"TAShonored is already loaded. Press Ctrl+End in-game to unload it first.\n");
         return finish(1);
     }
 
+    std::wstring copy = MakeInjectableCopy(dllPath);
+    if (copy.empty()) return finish(1);
+
     wprintf(L"Injecting into Dishonored.exe (pid %lu)...\n", pid);
-    if (!Inject(pid, dllPath)) {
-        wprintf(L"Failed. See TAShonored.log next to the DLL if it exists.\n");
+    if (!Inject(pid, copy)) {
+        wprintf(L"Failed. See %ls\\TAShonored.log if it exists.\n", DataDir().c_str());
         return finish(1);
     }
     wprintf(L"Done. TAShonored is running in-game (Insert = panel, Ctrl+End = unload).\n");

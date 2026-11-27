@@ -100,3 +100,32 @@ We recorded mana at 50 Hz while blinking (`record_regen.py`):
 
 The tool now shows the exact value, the queued regen on the bar, when regen starts and finishes,
 and a 12-second graph.
+
+## 4. Controlling time (milestone 3)
+
+**Why not just slow the game down?** Dishonored already has a "slow the world" knob (the one Bend
+Time and the LiveSplit speed-up use). But it changes how much game time each frame covers, and
+almost every trick in the run depends on the frame rate (KG, FPS jumps, Skaner clips). A slowed-down
+KG wouldn't be the same trick.
+
+**What we do instead** (`src/dll/time_control.cpp`): the engine measures each frame's duration
+with `QueryPerformanceCounter`, a Windows function that returns a high-resolution clock. We hook it,
+and also `timeGetTime` and `GetTickCount`, and hand the game a *virtual* clock that runs at, say, 25%
+of real speed. With a 250 fps cap, the engine still runs 250 frames per virtual second, 4 ms each,
+exactly like normal play. Each frame just takes 4x longer on your screen. This is the same idea as
+Cheat Engine's speedhack.
+
+When the speed changes, the virtual clock is "rebased": we note where both clocks are at that
+instant and continue from there, so the game never sees time jump.
+
+**Pause** (End by default) freezes the virtual clock right after a frame is shown. The engine then waits in its frame
+limiter for time that never passes. **Frame advance** lets the clock run until exactly one more frame
+has been shown, then freezes it again. Because the engine's own limiter decides when that frame
+happens, each step is one frame at whatever FPS cap your binds set: 4 ms at 250, 400 ms at 2.5.
+
+**Hotkeys moved to their own thread** (`src/dll/hotkeys.cpp`). Before, they were checked inside
+`Present`, which is called once per frame, so with the game paused nothing would ever check for
+the resume key.
+
+Side effects to know about: audio isn't slowed (Wwise runs on its own clock), and the mouse covers
+the same distance per *real* second, so it turns faster per game frame in slow motion.

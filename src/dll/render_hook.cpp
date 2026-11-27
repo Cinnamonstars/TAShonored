@@ -9,6 +9,7 @@
 
 #include "log.h"
 #include "overlay.h"
+#include "time_control.h"
 
 // HOW THIS WORKS
 // Every frame the game calls IDirect3DDevice9::Present() to show the finished
@@ -40,6 +41,7 @@ HRESULT __stdcall HookedPresent(IDirect3DDevice9* device, const RECT* src, const
     ++g_threadsInHooks;
     overlay::OnPresent(device);
     HRESULT hr = g_origPresent(device, src, dst, wnd, dirty);
+    timectl::OnPresent();  // the frame is on screen now: a pending pause / frame step takes effect here
     --g_threadsInHooks;
     return hr;
 }

@@ -10,11 +10,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 
 #include "game.h"
+#include "hotkeys.h"
 #include "log.h"
+#include "paths.h"
+#include "time_control.h"
 
 namespace tas::overlay {
 namespace {
@@ -22,31 +26,24 @@ namespace {
 bool g_initialized = false;
 bool g_initFailed = false;
 IDirect3DDevice9* g_device = nullptr;
-HWND g_window = nullptr;
-bool g_panelVisible = true;
 
-// Written by the loader thread (dllmain.cpp), read by the render thread, hence atomic.
+// Shared between the render thread and the hotkey thread, hence atomic.
+std::atomic<HWND> g_window{nullptr};
+std::atomic<bool> g_panelVisible{true};
+std::atomic<bool> g_layoutMode{false};  // panel can be dragged with the mouse
 std::atomic<bool> g_unloadRequested{false};
+std::string g_layoutIniPath;  // ImGui keeps a pointer to this, so it must outlive the context
 std::atomic<bool> g_shutdownRequested{false};
 std::atomic<bool> g_shutdownDone{false};
 
+// Two frame timers: "game" time is the (possibly slowed) clock the engine sees,
+// "real" time is the wall clock. At 25% speed: 250 fps game, ~62 fps real.
 LARGE_INTEGER g_qpcFrequency{};
-LARGE_INTEGER g_lastFrame{};
-double g_frameMsSmoothed = 0.0;
-
-// Turns "key is held" into "key was just pressed" so one press = one toggle.
-struct KeyEdge {
-    bool wasDown = false;
-    bool Pressed(bool down) {
-        bool pressed = down && !wasDown;
-        wasDown = down;
-        return pressed;
-    }
-};
-KeyEdge g_toggleKey;
-KeyEdge g_unloadKey;
-
-bool IsKeyDown(int virtualKey) { return (GetAsyncKeyState(virtualKey) & 0x8000) != 0; }
+LARGE_INTEGER g_lastFrameGame{};
+double g_lastFrameReal = 0.0;
+double g_gameFrameMs = 0.0;
+double g_realFrameMs = 0.0;
+float g_imguiDeltaTime = 1.0f / 60.0f;
 
 bool Init(IDirect3DDevice9* device) {
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -64,7 +61,9 @@ bool Init(IDirect3DDevice9* device) {
 
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;  // don't write imgui.ini into the game folder
+    // ImGui saves window positions in this file and restores them next time.
+    g_layoutIniPath = paths::DataFileUtf8(L"layout.ini");
+    io.IniFilename = g_layoutIniPath.c_str();
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;  // never touch the game's cursor
     ImGui::StyleColorsDark();
@@ -77,7 +76,8 @@ bool Init(IDirect3DDevice9* device) {
     g_device = device;
     g_window = window;
     QueryPerformanceFrequency(&g_qpcFrequency);
-    QueryPerformanceCounter(&g_lastFrame);
+    QueryPerformanceCounter(&g_lastFrameGame);
+    g_lastFrameReal = timectl::RealSeconds();
     LOG("Overlay initialized (device %p, window %p)", static_cast<void*>(device), static_cast<void*>(window));
     return true;
 }
@@ -91,23 +91,45 @@ void Shutdown() {
     LOG("Overlay shut down");
 }
 
-void HandleHotkeys() {
-    // Only react while the game window is focused, so typing elsewhere is safe.
-    bool focused = GetForegroundWindow() == g_window;
-    if (g_toggleKey.Pressed(focused && IsKeyDown(VK_INSERT))) g_panelVisible = !g_panelVisible;
-    if (g_unloadKey.Pressed(focused && IsKeyDown(VK_CONTROL) && IsKeyDown(VK_END))) {
-        LOG("Unload hotkey pressed");
-        g_unloadRequested = true;
-    }
-}
+// Exponential moving average so numbers are readable instead of flickering.
+double Smooth(double average, double sample) { return average == 0.0 ? sample : average * 0.95 + sample * 0.05; }
 
 void UpdateFrameTime() {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    double ms = double(now.QuadPart - g_lastFrame.QuadPart) * 1000.0 / double(g_qpcFrequency.QuadPart);
-    g_lastFrame = now;
-    // Exponential moving average so the number is readable instead of flickering.
-    g_frameMsSmoothed = g_frameMsSmoothed == 0.0 ? ms : g_frameMsSmoothed * 0.95 + ms * 0.05;
+    LARGE_INTEGER nowGame;
+    QueryPerformanceCounter(&nowGame);  // goes through our clock hook: game time
+    double gameMs = double(nowGame.QuadPart - g_lastFrameGame.QuadPart) * 1000.0 / double(g_qpcFrequency.QuadPart);
+    g_lastFrameGame = nowGame;
+    double nowReal = timectl::RealSeconds();
+    double realMs = (nowReal - g_lastFrameReal) * 1000.0;
+    g_lastFrameReal = nowReal;
+
+    if (gameMs > 0.0) g_gameFrameMs = Smooth(g_gameFrameMs, gameMs);  // 0 while paused: keep the last value
+    g_realFrameMs = Smooth(g_realFrameMs, realMs);
+    // ImGui's own clock would read game time too, and stop while paused; give it real time.
+    g_imguiDeltaTime = float(std::max(realMs / 1000.0, 0.0001));
+}
+
+// Big, centered status text while time is slowed or paused (shown even with the panel hidden).
+void DrawTimeBanner() {
+    char text[96];
+    if (timectl::IsPaused()) {
+        snprintf(text, sizeof(text), "PAUSED   [%s] step   [%s] resume", hotkeys::Label(hotkeys::Action::Step),
+                 hotkeys::Label(hotkeys::Action::Pause));
+    } else if (timectl::Speed() < 1.0) {
+        snprintf(text, sizeof(text), "SLOW MOTION %.0f%%", timectl::Speed() * 100.0);
+    } else {
+        return;
+    }
+    ImFont* font = ImGui::GetFont();
+    float size = ImGui::GetFontSize() * 1.6f;
+    ImVec2 textSize = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImVec2 pos((display.x - textSize.x) * 0.5f, display.y * 0.08f);
+    float pad = size * 0.3f;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(ImVec2(pos.x - pad, pos.y - pad), ImVec2(pos.x + textSize.x + pad, pos.y + textSize.y + pad),
+                        IM_COL32(0, 0, 0, 170), 4.0f);
+    draw->AddText(font, size, pos, IM_COL32(255, 220, 120, 255), text);
 }
 
 double NowSeconds() {
@@ -210,6 +232,12 @@ void DrawManaSection(const game::PlayerSnapshot& p) {
     float width = ImGui::GetFontSize() * 26.0f;
     DrawManaBar(p, width);
     ImGui::Text("Blinks available: %d", p.mana / game::kBlinkManaCost);
+    // When regen will reach the next blink's worth of mana (e.g. 60 = three blinks).
+    int nextBlinkMana = (p.mana / game::kBlinkManaCost + 1) * game::kBlinkManaCost;
+    if (p.regenRemaining > 0 && nextBlinkMana <= p.RegenTarget()) {
+        float seconds = std::max(0.0f, p.regenCountdown) + float(nextBlinkMana - p.mana - 1) * game::kRegenStepTime;
+        ImGui::Text("%d blinks (%d mana) in %.2f s", nextBlinkMana / game::kBlinkManaCost, nextBlinkMana, seconds);
+    }
     if (p.regenRemaining > 0) {
         if (p.regenInProgress) {
             ImGui::Text("Regen  +%d -> %d, done in %.2f s", p.regenRemaining, p.RegenTarget(),
@@ -246,15 +274,51 @@ void DrawWatermark() {
     draw->AddText(pos, IM_COL32(255, 196, 64, 255), text);
 }
 
+// In layout mode we give ImGui the mouse: the cursor position, and the *middle* button
+// acting as ImGui's left button. Middle-click so dragging the panel never clicks a menu
+// button (or attacks) in the game underneath. Outside layout mode ImGui gets no mouse.
+void FeedMouse(const D3DSURFACE_DESC& backBuffer) {
+    ImGuiIO& io = ImGui::GetIO();
+    bool layout = g_layoutMode;
+    io.MouseDrawCursor = layout;  // the game hides the Windows cursor, so ImGui draws its own
+    POINT cursor{};
+    RECT client{};
+    HWND window = g_window;
+    if (!layout || !GetCursorPos(&cursor) || !ScreenToClient(window, &cursor) || !GetClientRect(window, &client) ||
+        client.right <= 0 || client.bottom <= 0) {
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);  // "no mouse"
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        return;
+    }
+    // Window pixels -> back buffer pixels (they differ when the game renders at another resolution).
+    float x = float(cursor.x) * float(backBuffer.Width) / float(client.right);
+    float y = float(cursor.y) * float(backBuffer.Height) / float(client.bottom);
+    io.AddMousePosEvent(x, y);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+}
+
 void DrawPanel(const game::PlayerSnapshot& p) {
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                                   ImGuiWindowFlags_NoNav;
-    ImGui::SetNextWindowPos(ImVec2(16.0f, 160.0f), ImGuiCond_Always);
+    bool layout = g_layoutMode;
+    ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
+                             ImGuiWindowFlags_NoNav;
+    if (!layout) flags |= ImGuiWindowFlags_NoInputs;
+    ImGui::SetNextWindowPos(ImVec2(16.0f, 160.0f), ImGuiCond_FirstUseEver);  // later: saved position
     ImGui::SetNextWindowBgAlpha(0.65f);
     if (ImGui::Begin("TAShonored", nullptr, flags)) {
-        double fps = g_frameMsSmoothed > 0.0 ? 1000.0 / g_frameMsSmoothed : 0.0;
-        ImGui::Text("Game %s   %.0f fps (%.2f ms)", game::VersionName(), fps, g_frameMsSmoothed);
+        if (layout) {
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "MOVE MODE: drag with the MIDDLE mouse button");
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "(easiest in the game's Esc menu)  [%s] done",
+                               hotkeys::Label(hotkeys::Action::MovePanel));
+            ImGui::Separator();
+        }
+        double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
+        double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
+        ImGui::Text("Game %s   %.0f fps game / %.0f fps real", game::VersionName(), gameFps, realFps);
+        if (timectl::IsPaused()) {
+            ImGui::Text("Time   PAUSED (speed %.0f%% on resume)", timectl::Speed() * 100.0);
+        } else {
+            ImGui::Text("Time   speed %.0f%%", timectl::Speed() * 100.0);
+        }
 
         if (game::GetVersion() == game::Version::Unknown) {
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "Unsupported Dishonored.exe (image size 0x%08X)",
@@ -281,7 +345,13 @@ void DrawPanel(const game::PlayerSnapshot& p) {
             }
         }
         ImGui::Separator();
-        ImGui::TextDisabled("[Insert] hide panel   [Ctrl+End] unload");
+        using hotkeys::Action;
+        using hotkeys::Label;
+        ImGui::TextDisabled("[%s/%s] speed  [%s] 100%%  [%s] pause  [%s] step", Label(Action::Faster),
+                            Label(Action::Slower), Label(Action::ResetSpeed), Label(Action::Pause),
+                            Label(Action::Step));
+        ImGui::TextDisabled("[%s] hide  [%s] move  [%s] unload", Label(Action::TogglePanel),
+                            Label(Action::MovePanel), Label(Action::Unload));
     }
     ImGui::End();
 }
@@ -297,6 +367,8 @@ void RenderFrame(IDirect3DDevice9* device) {
     // Size the UI to the real back buffer (can differ from the window in fullscreen),
     // and scale text up on screens taller than 1080p.
     ImGui::GetIO().DisplaySize = ImVec2(float(desc.Width), float(desc.Height));
+    ImGui::GetIO().DeltaTime = g_imguiDeltaTime;
+    FeedMouse(desc);
     ImGui::GetStyle().FontScaleMain = std::max(1.0f, float(desc.Height) / 1080.0f);
     // Read the player once per frame; the history keeps recording while the panel is hidden.
     game::PlayerSnapshot player;
@@ -305,6 +377,7 @@ void RenderFrame(IDirect3DDevice9* device) {
 
     ImGui::NewFrame();
     DrawWatermark();
+    DrawTimeBanner();
     if (g_panelVisible) DrawPanel(player);
     ImGui::EndFrame();
     ImGui::Render();
@@ -353,7 +426,6 @@ void OnPresent(IDirect3DDevice9* device) {
         g_device = device;
     }
 
-    HandleHotkeys();
     UpdateFrameTime();
     RenderFrame(device);
 }
@@ -364,6 +436,20 @@ void OnBeforeReset() {
 
 void OnAfterReset(bool succeeded) {
     if (g_initialized && succeeded) ImGui_ImplDX9_CreateDeviceObjects();
+}
+
+HWND GameWindow() { return g_window; }
+
+void TogglePanel() { g_panelVisible = !g_panelVisible; }
+
+void ToggleLayoutMode() {
+    g_layoutMode = !g_layoutMode;
+    if (g_layoutMode) g_panelVisible = true;  // can't move a hidden panel
+}
+
+void RequestUnload() {
+    LOG("Unload hotkey pressed");
+    g_unloadRequested = true;
 }
 
 bool UnloadRequested() { return g_unloadRequested; }

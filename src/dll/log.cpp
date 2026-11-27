@@ -1,8 +1,12 @@
 #include "log.h"
 
+#include <windows.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+
+#include "paths.h"
 
 namespace tas::log {
 namespace {
@@ -10,16 +14,10 @@ FILE* g_file = nullptr;
 std::mutex g_mutex;
 }  // namespace
 
-void Init(HMODULE self) {
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(self, path, MAX_PATH);
-    // Replace "TAShonored.dll" with "TAShonored.log".
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash) {
-        wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"TAShonored.log");
-    }
+void Init() {
+    std::wstring path = paths::DataFile(L"TAShonored.log");
     std::lock_guard lock(g_mutex);
-    _wfopen_s(&g_file, path, L"w");  // fresh log on every load
+    _wfopen_s(&g_file, path.c_str(), L"w");  // fresh log on every load
 }
 
 void Write(const char* fmt, ...) {
