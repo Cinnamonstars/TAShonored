@@ -1,0 +1,9 @@
+build/
+out/
+bin/
+obj/
+.vs/
+*.log
+CMakeUserPresets.json
+CLAUDE.local.md
+__pycache__/
