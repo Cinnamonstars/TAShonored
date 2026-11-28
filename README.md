@@ -22,7 +22,7 @@ path trails, position save/load and input recording.
     the ghost that passed through it, and entering a map shows a split against the ghost.
   - Loading a save made during the attempt (quicksave/quickload tricks, autosave loads) continues
     the run. Loading an older save, or loading more than 8 s after saving, starts a new attempt.
-    Shift+F4 starts one manually.
+    The panel's **New attempt** button starts one manually.
   - Mission end: when the mission stats screen opens, the attempt's time stops (where
     LiveSplit splits) and shows your mission time against the ghost's. The attempt ends when the
     next mission loads, and the next mission gets a new one.
@@ -42,6 +42,8 @@ path trails, position save/load and input recording.
   - Instant position save/load.
   - No-blind toggle.
   - Blink aim distance and height.
+- **Next:** input recording, then research into replays and determinism. See
+  [docs/roadmap.md](docs/roadmap.md) for the full plan.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
 +1 every 0.1 s until those 20 are back. Only the last cast counts, so quick chains of blinks
