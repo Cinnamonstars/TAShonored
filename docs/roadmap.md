@@ -17,8 +17,57 @@ feature works is in `devlog.md`.
 | Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): exact within one map from a save load, plus take over. Rare RNG drift |
 | Full world rewind | Not realistic as in emulators | Done the realistic way (milestone 5): quickload, fast-forward the replay, pause, take over |
 | Pickup highlights (potions, runes, charms, ammo) | Medium | Done (2026-11-28, devlog section 14) |
-| Trigger and volume highlights | Medium | Done (2026-11-28, devlog section 14); map-change triggers not marked yet |
-| Input editing (frame-by-frame editor) | After replay works | Not started |
+| Trigger and volume highlights | Medium | Done (2026-11-28, devlog sections 14 and 16), including map changes: doors and the conversations that end a mission |
+| Input editing (frame-by-frame editor) | After replay works | Done (2026-11-28, devlog section 18): in-game piano roll, mouse only |
+
+## Next steps
+
+After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
+
+1. **Mark map-change triggers.** Done 2026-11-28 (devlog section 16); conversations retest pending.
+   - Follow each trigger's Kismet events to see whether it leads to a map change:
+     - Actor.GeneratedEvents +0x230 → SequenceEvent (SeqEvent_Touch) → SequenceOp.OutputLinks
+       +0xAC (0x38-byte entries; Links +0: LinkedOp +0, InputLinkIdx +4).
+     - Look for SeqAct_PrepareMapChange (MainLevelName +0x108), SeqAct_CommitMapChange,
+       DisSeqAct_NotifyMissionEnd or SeqAct_LevelStreaming (LevelName +0x110).
+     - Remote events: SeqAct_ActivateRemoteEvent.EventName +0xFC → SeqEvent_RemoteEvent.EventName
+       +0x110.
+   - Draw those triggers in their own color, labeled with the destination map
+     (`src/dll/triggers.cpp`).
+2. **Skip world drawing while fast-forwarding.** Done 2026-11-28 (devlog section 17).
+   - No trail, pickups or triggers while `timectl::FastForward()` is on (`overlay.cpp` DrawWorld).
+   - The trail costs up to 0.5 ms per frame, and fast-forward is limited by drawing (devlog
+     section 15).
+3. **Input editor** (frame-by-frame). Done 2026-11-28 (devlog section 18).
+   - `.tasinputs` is text: per-frame event lines, plus keys/cursor/fps/check lines.
+   - The panel only gets the mouse. An editor needs the keyboard fed to ImGui in interact mode, and
+     kept from the game (`input_hook.cpp`).
+4. **Recordings that continue through map transitions.**
+   - A recording ends at `replay::OnLoadStart`, so a mission-start recording covers only the
+     mission's first map.
+   - Needed for mission-length or full-game TAS:
+     - keep recording across the load (it's already reseeded at its start and end);
+     - record and inject the loading screen's "press any key";
+     - number frames across loads, with a `map=` line per stretch.
+5. **Install a recording's bundled save.**
+   - Copy `<file>-<hash>.sav` (next to the recording) into a dedicated manual slot in the Steam
+     Cloud save folder (`savefiles::Folder()`), so other people's recordings replay.
+   - Decide first which slot it may overwrite, and check Steam Cloud's behavior.
+6. **Sequence-break research,** after the tool work.
+   - Leads:
+     - the fade flag World+0x184 (section 5);
+     - the leaning-camera clip;
+     - what the game checks before a level transition or cutscene;
+     - gaps in blocking volumes (now visible with the Triggers highlight).
+   - The exec command notes' slot numbers are off by one; the correct ones are in section 12.
+
+Before a public release: compile the trace and probe code out (a CMake option, off in Release).
+
+Small open checks:
+- `determinism::SetForcedForInputs(false)` doesn't turn fixed step, lockstep and reseed back off
+  after a recording. Is that intended?
+- Blink stretches of the trail are colored "slow" (blue), because the game's velocity stays near
+  zero during a blink. They could get their own color.
 
 **Change from the plan:** slowdown was meant to use the engine's time dilation (what Bend Time
 uses). That changes how much game time each frame covers, and the run's tricks are frame-rate

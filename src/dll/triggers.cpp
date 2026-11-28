@@ -5,10 +5,12 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "kismet.h"
 #include "log.h"
 #include "settings.h"
 #include "time_control.h"
@@ -31,10 +33,35 @@ constexpr uint32_t kConvexElemSize = 0x64;           // KConvexElem: VertexData 
 constexpr uint32_t kDynamicEnabled = 0x278;          // DynamicTriggerVolume.bEnabled (bit 0)
 constexpr uint32_t kVolumeFlags = 0x280;             // PhysicsVolume: bPainCausing 0x2, bWaterVolume 0x800;
                                                      // LevelStreamingVolume: bDisabled 0x2
+constexpr uint32_t kActorLocation = 0xC4;            // Actor.Location
+// A conversation (DisDialogOneShot) is an actor of its own, not where the person is. Its
+// m_MeSpeaker (+0x254, a DisOneOffSpeaker) says who talks:
+constexpr uint32_t kSpeakerNickName = 0x254;         // m_SpeakerNickName (FName, e.g. "Samuel")
+constexpr uint32_t kSpeakerSpawner = 0x254 + 0x8;    // m_pSpawner: the DishonoredSpawner that makes the NPC
+constexpr uint32_t kSpeakerActor = 0x254 + 0xC;      // m_pAttachedActor: or an actor it's attached to
+constexpr uint32_t kSpeakerVoice = 0x254 + 0x10;     // m_pVoiceData: the conversation's voice data
+constexpr uint32_t kSpawnedPawns = 0x264;            // DishonoredSpawner.m_SpawnedPawns (TArray of pawns)
+// An NPC lists the voice data of its conversations: DishonoredNPCPawn.m_SpawnerInfo (+0xC80)
+// .m_DialogOneShots (+0x4), a TArray of DisSpeakerOneShotInfo (8 bytes, m_pOneShot +0).
+constexpr uint32_t kPawnOneShots = 0xC80 + 0x4;
+constexpr uint32_t kPawnCylinder = 0x3E0;            // Pawn.CylinderComponent (CollisionHeight +0x1C4)
 constexpr float kUnitsPerMetre = 100.0f;
 constexpr float kLabelDistance = 20.0f * kUnitsPerMetre;
+constexpr float kMarkerRadius = 60.0f;               // the ring around an interactable that changes the map
+constexpr ImU32 kMapChangeColor = IM_COL32(255, 80, 255, 255);
 
-enum class Kind : uint8_t { Other, TriggerVolume, DynamicTriggerVolume, Trigger, Blocking, Physics, Water, Streaming };
+// MapChangeActor: any other actor whose "used" event leads to a map change (a door, a boat).
+enum class Kind : uint8_t {
+    Other,
+    TriggerVolume,
+    DynamicTriggerVolume,
+    Trigger,
+    Blocking,
+    Physics,
+    Water,
+    Streaming,
+    MapChangeActor
+};
 
 struct Shape {
     std::vector<std::pair<Vec3, Vec3>> edges;  // world space (volumes)
@@ -49,6 +76,11 @@ struct Volume {
     Kind kind = Kind::Other;
     std::string name;  // the actor's object name, e.g. "TriggerVolume_12" (as Kismet refers to it)
     Shape shape;
+    std::optional<kismet::MapChange> mapChange;  // its Kismet events lead to a map change
+    bool dialog = false;                         // a conversation: drawn at its speaker
+    uintptr_t speaker = 0, speakerClass = 0;     // ...found at each scan (FindSpeaker)
+    bool speakerIsPawn = false;                  // ...an NPC: the ring goes at its feet
+    std::string speakerHow;                      // how it was found, for the log
 };
 
 constexpr const char* kCategoryNames[] = {"Triggers", "Blocking volumes (invisible walls)", "Pain and water volumes",
@@ -64,6 +96,7 @@ std::atomic<float> g_distance{40.0f};
 std::unordered_map<uintptr_t, Kind> g_classKinds;
 std::vector<uintptr_t> g_actors;
 std::vector<Volume> g_volumes;
+std::unordered_map<uintptr_t, uintptr_t> g_noMapChange;  // other actors already checked: actor -> its class
 uintptr_t g_scannedPawn = 0;
 double g_lastScan = -1e9;
 bool g_loggedMismatch = false;
@@ -88,6 +121,115 @@ Kind KindOf(uintptr_t cls) {
     if (g_classKinds.size() > 8192) g_classKinds.clear();
     g_classKinds.emplace(cls, kind);
     return kind;
+}
+
+// Is the class (or one it extends) named `name`? Cached per class and name.
+bool IsA(uintptr_t cls, const char* name) {
+    static std::map<std::pair<uintptr_t, std::string>, bool> cache;
+    auto key = std::make_pair(cls, std::string(name));
+    if (auto found = cache.find(key); found != cache.end()) return found->second;
+    bool result = false;
+    for (uintptr_t c = cls; c && !result; c = game::SuperClass(c)) result = game::ObjectName(c) == name;
+    if (cache.size() > 8192) cache.clear();
+    cache.emplace(key, result);
+    return result;
+}
+
+// Reads a TArray of pointers-first entries (`stride` bytes each): the first field of each.
+std::vector<uintptr_t> ReadFirstFields(uintptr_t array, uint32_t stride) {
+    uintptr_t data = 0;
+    int32_t count = 0;
+    std::vector<uintptr_t> out;
+    if (!game::ReadValue(array, data) || !game::ReadValue(array + 4, count) || !data || count <= 0 || count > 64) return out;
+    for (int32_t i = 0; i < count; ++i) {
+        uintptr_t value = 0;
+        if (game::ReadValue(data + uintptr_t(i) * stride, value) && value) out.push_back(value);
+    }
+    return out;
+}
+
+// Who speaks in a conversation, in the order that's most certain:
+// 1. the actor it's attached to;
+// 2. the NPC that lists the conversation's voice data among its own conversations;
+// 3. the NPC its spawner made;
+// 4. the spawner itself (its NPC isn't there), or the conversation itself (no speaker named).
+// `how` says which, for the log. `isPawn`: an NPC (1-3 can be one).
+uintptr_t FindSpeaker(uintptr_t dialog, const std::vector<uintptr_t>& npcs, std::string& how, bool& isPawn) {
+    uintptr_t actor = 0, voice = 0, spawner = 0;
+    isPawn = false;
+    // Samuel's conversation is "attached" to his spawner: that's not where he stands, so a
+    // spawner goes on to the next steps instead.
+    bool attachedSpawner = false;
+    if (game::ReadValue(dialog + kSpeakerActor, actor) && actor) {
+        attachedSpawner = IsA(game::ObjectClass(actor), "DishonoredSpawner");
+    }
+    if (actor && !attachedSpawner) {
+        how = "the actor it's attached to";
+        isPawn = IsA(game::ObjectClass(actor), "DishonoredNPCPawn");
+        return actor;
+    }
+    if (game::ReadValue(dialog + kSpeakerVoice, voice) && voice) {
+        for (uintptr_t npc : npcs) {
+            for (uintptr_t oneShot : ReadFirstFields(npc + kPawnOneShots, 8)) {
+                if (oneShot != voice) continue;
+                how = "the NPC with its voice data";
+                isPawn = true;
+                return npc;
+            }
+        }
+    }
+    if (!game::ReadValue(dialog + kSpeakerSpawner, spawner) || !spawner) spawner = attachedSpawner ? actor : 0;
+    if (!spawner) {
+        how = "the conversation itself (no speaker found)";
+        return dialog;
+    }
+    if (std::vector<uintptr_t> pawns = ReadFirstFields(spawner + kSpawnedPawns, 4); !pawns.empty()) {
+        how = "the NPC its spawner made";
+        isPawn = true;
+        return pawns.front();
+    }
+    how = "its spawner (no NPC found)";
+    return spawner;
+}
+
+// The speakers of the conversations among `volumes`, found again at each scan (NPCs come and go).
+void FindSpeakers(std::vector<Volume>& volumes) {
+    std::vector<uintptr_t> npcs;
+    bool any = std::any_of(volumes.begin(), volumes.end(), [](const Volume& v) { return v.dialog; });
+    if (!any) return;
+    for (uintptr_t actor : g_actors) {
+        if (uintptr_t cls = game::ObjectClass(actor); cls && IsA(cls, "DishonoredNPCPawn")) npcs.push_back(actor);
+    }
+    for (Volume& v : volumes) {
+        if (!v.dialog) continue;
+        std::string how;
+        v.speaker = FindSpeaker(v.actor, npcs, how, v.speakerIsPawn);
+        v.speakerClass = game::ObjectClass(v.speaker);
+        if (how != v.speakerHow) {
+            LOG("Triggers: %s: speaker is %s (%s)", v.name.c_str(), how.c_str(), game::ObjectName(v.speaker).c_str());
+            v.speakerHow = how;
+        }
+    }
+}
+
+// Where a map-change marker goes: the actor (a door), or a conversation's speaker; for an NPC,
+// at its feet (an actor's Location is the middle of its collision cylinder).
+Vec3 MarkerSpot(const Volume& v) {
+    uintptr_t at = v.actor;
+    bool pawn = false;
+    if (v.dialog && v.speaker && game::ObjectClass(v.speaker) == v.speakerClass) {
+        at = v.speaker;
+        pawn = v.speakerIsPawn;
+    }
+    Vec3 spot = v.shape.center;
+    game::ReadValue(at + kActorLocation, spot);
+    uintptr_t cylinder = 0;
+    float halfHeight = 0.0f;
+    if (pawn && game::ReadValue(at + kPawnCylinder, cylinder) && game::ReadValue(cylinder + kCylinderHalfHeight, halfHeight) &&
+        halfHeight > 0.0f && halfHeight < 500.0f) {
+        spot.z -= halfHeight;
+    }
+    return spot;
 }
 
 Category CategoryOf(Kind kind) {
@@ -234,16 +376,21 @@ bool BuildShape(const Volume& v, Shape& out) {
 }
 
 void Scan(uintptr_t pawn) {
-    if (pawn != g_scannedPawn) g_volumes.clear();  // a load: every actor is new
+    bool newPawn = pawn != g_scannedPawn;
+    if (newPawn) {  // a load: every actor is new
+        g_volumes.clear();
+        g_noMapChange.clear();
+        kismet::Reset();
+    }
     if (!game::LevelActors(g_actors)) return;
+    kismet::AddRoots(g_actors);  // the level scripts, for remote events (kismet.h)
     // Shapes already read are kept; volumes of streaming levels that went away are dropped.
     std::unordered_map<uintptr_t, size_t> known;
     for (size_t i = 0; i < g_volumes.size(); ++i) known[g_volumes[i].actor] = i;
     std::vector<Volume> next;
     for (uintptr_t actor : g_actors) {
         uintptr_t cls = game::ObjectClass(actor);
-        Kind kind = cls ? KindOf(cls) : Kind::Other;
-        if (kind == Kind::Other) continue;
+        if (!cls) continue;
         if (auto found = known.find(actor); found != known.end() && g_volumes[found->second].cls == cls) {
             next.push_back(std::move(g_volumes[found->second]));
             continue;
@@ -251,11 +398,44 @@ void Scan(uintptr_t pawn) {
         Volume v;
         v.actor = actor;
         v.cls = cls;
-        v.kind = kind;
+        v.kind = KindOf(cls);
+        if (v.kind == Kind::Other) {
+            // Not a volume: is it something you use that changes the map? Each actor is checked
+            // once (remembered with its class, in case a new actor gets the same address).
+            if (auto checked = g_noMapChange.find(actor); checked != g_noMapChange.end() && checked->second == cls) {
+                continue;
+            }
+            if (kismet::HasEvents(actor)) v.mapChange = kismet::MapChangeOf(actor, true);
+            if (!v.mapChange) {
+                g_noMapChange[actor] = cls;
+                continue;
+            }
+            v.kind = Kind::MapChangeActor;
+            v.name = game::ObjectName(actor);
+            v.dialog = IsA(cls, "DisDialogOneShot");
+            int32_t nickname = -1;
+            if (v.dialog && game::ReadValue(actor + kSpeakerNickName, nickname)) {
+                if (std::string speaker = game::NameText(nickname); !speaker.empty() && speaker != "None") {
+                    v.name = speaker + " (talk)";
+                }
+            }
+            game::ReadValue(actor + kActorLocation, v.shape.center);  // a conversation's: until its speaker is found
+            v.shape.radius = kMarkerRadius;
+            next.push_back(std::move(v));
+            continue;
+        }
         v.name = game::ObjectName(actor);
-        if (BuildShape(v, v.shape)) next.push_back(std::move(v));
+        if (!BuildShape(v, v.shape)) continue;
+        if (kismet::HasEvents(actor)) v.mapChange = kismet::MapChangeOf(actor, false);
+        next.push_back(std::move(v));
     }
-    if (pawn != g_scannedPawn) LOG("Triggers: %zu volumes and triggers", next.size());
+    if (newPawn) {
+        auto changes = std::count_if(next.begin(), next.end(), [](const Volume& v) { return v.mapChange.has_value(); });
+        LOG("Triggers: %zu volumes, triggers and interactables, %d of them lead to a map change", next.size(),
+            int(changes));
+        kismet::LogSummary();
+    }
+    FindSpeakers(next);
     g_volumes = std::move(next);
 }
 
@@ -306,7 +486,10 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const Vec3& viewer) {
     float maxDistance = g_distance * kUnitsPerMetre;
     for (const Volume& v : g_volumes) {
         if (!g_categories[size_t(CategoryOf(v.kind))] || game::ObjectClass(v.actor) != v.cls) continue;
-        Vec3 d = Sub(v.shape.center, viewer);
+        Vec3 center = v.shape.center;
+        bool marker = v.kind == Kind::MapChangeActor;
+        if (marker) center = MarkerSpot(v);  // read every frame: it can move (an NPC walks around)
+        Vec3 d = Sub(center, viewer);
         float distance = std::sqrt(Dot(d, d));
         if (distance - v.shape.radius > maxDistance) continue;
         uint32_t flags2 = 0, volumeFlags = 0, dynamicFlags = 0;
@@ -320,16 +503,30 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const Vec3& viewer) {
         if (v.kind == Kind::DynamicTriggerVolume && game::ReadValue(v.actor + kDynamicEnabled, dynamicFlags)) {
             active = active && (dynamicFlags & 1);
         }
-        ImU32 color = ColorOf(v.kind, volumeFlags);
-        if (!active) color = (color & ~IM_COL32_A_MASK) | (ImU32(70) << IM_COL32_A_SHIFT);  // switched off: faint
-        if (v.shape.cylinder) {
+        if (marker) active = true;  // something you use: its collision doesn't matter
+        // A map change whose events are all switched off (or used up) doesn't fire (yet).
+        bool eventOn = !v.mapChange || kismet::Enabled(*v.mapChange);
+        ImU32 color = v.mapChange ? kMapChangeColor : ColorOf(v.kind, volumeFlags);
+        if (!active || !eventOn) color = (color & ~IM_COL32_A_MASK) | (ImU32(70) << IM_COL32_A_SHIFT);  // faint
+        ImVec2 screen;
+        bool onScreen = world::Project(cam, center, screen);
+        if (marker) {
+            world::GroundCircle(draw, cam, center, kMarkerRadius, color, 2.0f);
+            if (onScreen) draw->AddCircleFilled(screen, 5.0f, color);
+        } else if (v.shape.cylinder) {
             DrawCylinder(draw, cam, v.shape, color);
         } else {
             for (const auto& [a, b] : v.shape.edges) world::Line(draw, cam, a, b, color, 1.5f);
         }
-        ImVec2 screen;
-        if (distance < kLabelDistance && world::Project(cam, v.shape.center, screen)) {
-            std::string label = active ? v.name : v.name + " (off)";
+        // Map changes are labeled as far as they're drawn, everything else only up close.
+        if (onScreen && distance < (v.mapChange ? maxDistance : kLabelDistance)) {
+            std::string label = v.name;
+            if (v.mapChange) label += " -> " + v.mapChange->destination;
+            if (!active) {
+                label += " (off)";
+            } else if (!eventOn) {
+                label += " (event off)";
+            }
             draw->AddText(ImVec2(screen.x + 1.0f, screen.y + 1.0f), IM_COL32(0, 0, 0, 200), label.c_str());
             draw->AddText(screen, color, label.c_str());
         }
@@ -338,7 +535,9 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const Vec3& viewer) {
 
 void Clear() {
     g_volumes.clear();
+    g_noMapChange.clear();
     g_scannedPawn = 0;
+    kismet::Reset();
 }
 
 bool Visible() { return g_visible; }

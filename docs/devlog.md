@@ -792,3 +792,151 @@ worst case: thousands of trail points, all within the 80 m draw distance.
 **Result at 180 s, looking at the trail:** overlay 0.63 ms, of which trail 0.51, pickups 0.01,
 panel 0.03. The game stayed at its 250 fps cap. What's left is drawing the lines that really are
 on screen.
+
+## 16. Which triggers change the map (Kismet)
+
+The Triggers highlight now draws the triggers that lead to a map change in magenta, labeled with
+the map (`TriggerVolume_3 -> L_PrsnSewer_P`). It also marks the things you *use* to change the map,
+such as doors and boats, with a magenta ring. (`src/dll/kismet.cpp`)
+
+**Kismet** is UE3's visual scripting. A level designer wires boxes together: an *event* ("the
+player touched TriggerVolume_3") to *actions* ("play this cutscene", "load that map"). In memory
+each box is an object, a `SequenceOp`, and its `OutputLinks` list the boxes it fires next. An
+actor's own events are in `Actor.GeneratedEvents`. So the question "does touching this trigger
+change the map?" becomes a graph search:
+- start at the trigger's events and follow every output link;
+- if the search reaches `SeqAct_PrepareMapChange` (it names the map, `MainLevelName`),
+  `SeqAct_CommitMapChange` (switch to the prepared map), Dishonored's `DisSeqAct_NotifyMissionEnd`,
+  or a console command `open <map>`, it's a map change.
+
+Three kinds of links don't go through `OutputLinks`, so the search handles them itself:
+- **Remote events:** `SeqAct_ActivateRemoteEvent` fires every `SeqEvent_RemoteEvent` with the same
+  name, in any loaded level. To find those, each level's whole script is indexed once: climb
+  `ParentSequence` from any event to the top, then walk `SequenceObjects` down through every
+  script inside it.
+- **Scripts inside scripts:** a `Sequence` box is entered through its `SeqEvent_SequenceActivated`
+  inputs, and `SeqAct_FinishSequence` inside it continues at the Sequence box's own outputs.
+- **Prepared elsewhere:** if a chain only commits (the map was prepared earlier, for example when
+  the level started), the label takes the map its level's script prepares, if there's exactly one.
+
+A level has thousands of boxes, and many triggers share chains. So the search keeps its answer
+for each box (*memoization*): a box shared by twenty triggers is only followed once. Kismet
+graphs can loop, so a box that's already on the current path counts as "leads nowhere" for that
+path.
+
+**Switched off.** Kismet can switch events on and off (`bEnabled`), and an event can be limited to
+firing N times (`MaxTriggerCount`). A map change whose events are all off or used up is drawn
+faint and labeled "(event off)". That's useful for sequence breaks: it shows which triggers only
+come alive after something else has happened.
+
+**Interactables.** For an actor that isn't a trigger or volume, only its "used" events count
+(`SeqEvent_Used`, `DisSeqEvent_Used`, `DisSeqEvent_Interact`) and conversation choices
+(`DisSeqEvent_DialogOutputs`). Otherwise an NPC whose death starts a cutscene that ends in a map
+change would be marked too. An actor that has another kind of event leading to a map change gets
+a log line instead, so the list can be checked.
+
+**What the game really does** (tested 2026-11-28: Coldridge, the sewers, the Outsider's dream,
+the pub, Campbell's streets and the Overseer office). The map packages aren't decompiled, so this
+was unknown before:
+- **No trigger volume changed the map** in any of those maps. Every map change is something you
+  use: a door or hatch (`DishonoredUsableObject`), whose `DisSeqEvent_Used` leads to
+  `SeqAct_PrepareMapChange` and `SeqAct_CommitMapChange`. In Campbell's streets that's eight
+  doors: to the Overseer office, Galvani's, the art dealer's and the distillery.
+- **Mission ends hang on a conversation**, not on the boat. When you tell Samuel you're ready,
+  that's a choice in a conversation actor (`DisDialogOneShot`), whose `DisSeqEvent_DialogOutputs`
+  event leads to the mission stats and the next maps (`mission end, L_Pub_Day_P,
+  L_Pub_Morning_P`: which pub depends on how the mission went). The first build only counted
+  "used" events, so the log said "not drawn" for it. Conversation choices count now.
+- A conversation actor stands somewhere of its own, not where the person is. Its `m_MeSpeaker`
+  names the speaker: an actor it's attached to, or the spawner that makes the NPC, plus the
+  conversation's voice data. The first try used the spawner's list of NPCs it made
+  (`m_SpawnedPawns`). The ring then sat on the floor two metres from Samuel, where his spawner
+  stands. The log showed why: Samuel's conversation names his *spawner* as the actor it's
+  attached to, so the lookup stopped there. Now an attached spawner doesn't count, and the
+  speaker is found the other way round: each NPC lists the voice data of its own conversations
+  (`m_SpawnerInfo.m_DialogOneShots`), so the speaker is the NPC whose list has this
+  conversation's. The log says which way it was found. (Not checked in-game yet: the ring next
+  to Samuel was good enough for now.)
+  The ring goes at the NPC's feet (an actor's Location is the middle of its collision cylinder,
+  so half the cylinder's height lower). Its position is read every frame, since NPCs walk around.
+  It's labeled with the speaker's nickname ("Samuel (talk) -> ...").
+- Following a whole level's Kismet takes 0.6–2.3 ms per load (150–280 actors with events, up to
+  1,900 boxes).
+
+## 17. No world drawing while fast-forwarding
+
+A replay fast-forwarding to its pause frame (a rewind, or "Fast-forward to frame") runs frames as
+fast as they can be drawn (section 10). Our own world drawing (trail, pickups, triggers) was part
+of each frame's cost, so it's now skipped while fast-forward is on, and a "FAST-FORWARD" banner
+says why it's gone. Nothing is cleared, so it's all back at the pause. The trail keeps recording.
+
+The gain is at most what the world drawing cost, about 0.5 ms per frame in the worst case
+(section 15). Most of a frame is the game's own rendering, which can't be skipped: the game
+would then run a different frame, and the replay would desync. To compare, the log now says how
+fast each fast-forward ran: `Fast-forward off: N frames in X s (Y fps)`.
+
+**Measured (2026-11-28):** recordings made at 250 fps fast-forwarded at 405 fps (Campbell's
+streets, 10,488 frames) and 472–521 fps (Dishonored's tower, 4,000–6,400 frames), so 1.6–2.1x
+real time. Before, it was 1.2–1.5x. That's not a controlled comparison (other maps, other views),
+but it's clearly faster.
+
+## 18. The input editor
+
+A recording is plain text, and it could always be edited by hand. But one changed key press
+means several lines that have to agree with each other. The input editor does that bookkeeping.
+It's a window opened from the TAS tab (Edit, next to Replay) that shows the recording as a
+**piano roll**, the usual TAS-tool view: one row per frame, one column per key, filled where the
+key is held, plus the mouse movement per frame.
+
+**What one key press is in a recording** (read off real recordings):
+- the event: `103 K W Pressed | C 77`. The `C` is the typed character, which Windows sends after
+  the key: `w`, or `W` with Shift held. Releasing is `K W Released`, with no character.
+- a held mouse button also gets a `Repeat` on every frame (the engine polls the mouse), after the
+  mouse movement: `4096 A MouseX -22 … | A MouseY -2 … | K RightMouseButton Repeat`.
+- the game's own key reads: in the `keys` lines (GetKeyState answers, section 9) the key reads
+  `FF80` (held) from that frame on. Bit 0 is the key's **toggle bit**. It flips on every press
+  (`57:FF81`): for Caps Lock that's the light, but Windows keeps it for every key.
+
+An edit changes the events, then the key reads. It changes only what the edit changes: the held
+bits where the held state changed, and the toggle bit flipped from a press that was added or
+removed. The file's own reads are otherwise kept as they are, because they don't always follow the
+events exactly. At a take over the reads switch from the replay's answers to your keyboard's, so
+the toggle bits jump. And a key the take over presses shows up in the reads one frame after its
+event. Frames an edit doesn't touch keep their text exactly.
+
+**Checkpoints.** A recording's `check` lines are the replay's sync test. After an edit the game does
+something different from that frame on, so an edited file leaves out the checkpoints from its
+first edited frame on, and names its source in an `edit=<file> <frame>` line.
+
+**Mouse only.** The panel gets no keyboard (section 11), so everything is done with the mouse:
+- click a key cell to hold or release the key on that frame, and drag down the column to paint
+  more cells the same way;
+- drag a MouseX or MouseY cell sideways to change the movement;
+- click a frame number to select it, for Insert before / Delete from here and Replay to here;
+- the Frame slider scrolls to a frame (the panel gets no mouse wheel either).
+
+**Replay to here** saves the edit as a new file (`<name>-edit<n>.tasinputs`; the original is never
+overwritten), then replays it from its save, fast-forwards to the selected frame and pauses.
+While a fixed-step replay is paused the game thread is held and nothing is drawn, so the editor
+can't be clicked then. To edit again: resume or stop the replay (interact mode, Ctrl+Insert, has
+the Stop button), or take over and play on from there.
+
+**Tested outside the game.** The file model (`src/dll/tasinputs_edit.cpp`) doesn't touch the game,
+so a console tool tests it on every recording: `build/x86/bin/Release/TasInputsCheck.exe`
+(source in `tools/tasinputs_check`). On all ten recordings (up to 18,550 frames):
+- read and written back unedited, a file is the same bytes;
+- every key's held state from the events matches its held bit in the key reads, on every frame;
+  the one exception is the take-over frame in the branch recording (above);
+- holding a key on a frame and letting go again, moving the mouse and back, and inserting frames
+  and deleting them again all give the original bytes;
+- after a real edit (a key held differently for 30 frames, 50 frames deleted or inserted), the
+  key reads still agree with the events.
+`TasInputsCheck --hold <file> <key> <from> <to> <0|1> <out>` makes one edit, to look at what it
+does to the file.
+
+**Tested in-game (2026-11-28, Dishonored's tower).**
+- A branch recording, edited and replayed to its end with Replay to here, stayed in sync to the
+  last frame.
+- The real use: a jump that was pressed too late. The jump key was held a few frames longer in
+  the editor, and the edit replayed to the end of the cutscene that follows. Then a take over
+  carried on from the new spot.

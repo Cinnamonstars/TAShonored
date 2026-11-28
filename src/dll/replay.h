@@ -81,6 +81,7 @@ uint32_t RecordedFrames();  // frames so far in the current (or last) recording
 // %LOCALAPPDATA%\TAShonored\replays\<mission>\<map>. The hotkey thread reads it again when the map
 // or mission changes; `rescan` reads it now.
 std::vector<std::string> Recordings(bool rescan);
+std::wstring RecordingsFolder();  // the folder Recordings() lists
 int SelectedRecording();  // index into Recordings()
 void SelectRecording(int index);
 

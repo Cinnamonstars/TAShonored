@@ -160,7 +160,14 @@ void UpdateFrameTime() {
 // Big, centered status text while time is slowed or paused (shown even with the panel hidden).
 void DrawTimeBanner() {
     char text[96];
-    if (timectl::IsPaused()) {
+    if (timectl::FastForward()) {  // the trail and highlights are hidden meanwhile (DrawWorld)
+        int32_t target = replay::Status().pauseAt;
+        if (target >= 0) {
+            snprintf(text, sizeof(text), "FAST-FORWARD to frame %d", target);
+        } else {
+            snprintf(text, sizeof(text), "FAST-FORWARD");
+        }
+    } else if (timectl::IsPaused()) {
         snprintf(text, sizeof(text), "PAUSED   [%s] step   [%s] resume",
                  hotkeys::Label(hotkeys::Action::Step).c_str(), hotkeys::Label(hotkeys::Action::Pause).c_str());
     } else if (timectl::Speed() < 1.0) {
@@ -191,6 +198,14 @@ void DrawWorld(const game::PlayerSnapshot& p, const std::string& level) {
     if (!p.valid || game::IsLoading()) {
         pickups::Clear();
         triggers::Clear();
+        return;
+    }
+    // Fast-forward (a replay on its way to its pause frame) runs as fast as frames can be drawn,
+    // so our world drawing is skipped then. Nothing is cleared: it's all back at the pause.
+    if (timectl::FastForward()) {
+        g_triggersMs = Smooth(g_triggersMs, 0.0);
+        g_pickupsMs = Smooth(g_pickupsMs, 0.0);
+        g_trailMs = Smooth(g_trailMs, 0.0);
         return;
     }
     world::Camera cam = world::MakeCamera(p.view, ImGui::GetIO().DisplaySize);
@@ -403,6 +418,7 @@ void RenderFrame(IDirect3DDevice9* device) {
     if (g_panelVisible) {
         double start = timectl::RealSeconds();
         DrawPanel(player, interactive);
+        panel::DrawEditor(interactive);  // the input editor's window, while it's open
         g_panelMs = Smooth(g_panelMs, (timectl::RealSeconds() - start) * 1000.0);
     }
     ImGui::EndFrame();

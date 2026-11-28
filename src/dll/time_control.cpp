@@ -182,6 +182,9 @@ double g_stateChangedAt = 0.0;  // real seconds
 std::atomic<bool> g_fixedMode{false};
 double g_nextFixedFrame = 0.0;  // real time the next fixed-step frame may start (game thread only)
 std::atomic<bool> g_fastForward{false};  // SetFastForward: no pacing between fixed-step frames
+// How fast a fast-forward ran, for the log: frames counted in OnFixedFrame while it's on.
+std::atomic<uint32_t> g_fastFrames{0};
+std::atomic<double> g_fastSince{0.0};  // real seconds
 
 void SetState(State s) {
     g_state = s;
@@ -302,7 +305,16 @@ void SetFixedMode(bool on) {
 }
 
 void SetFastForward(bool on) {
-    if (g_fastForward.exchange(on) != on) LOG("Fast-forward %s", on ? "on" : "off");
+    if (g_fastForward.exchange(on) == on) return;
+    if (on) {
+        g_fastFrames = 0;
+        g_fastSince = RealSeconds();
+        LOG("Fast-forward on");
+        return;
+    }
+    double seconds = RealSeconds() - g_fastSince;
+    uint32_t frames = g_fastFrames;
+    LOG("Fast-forward off: %u frames in %.2f s (%.0f fps)", frames, seconds, seconds > 0.0 ? frames / seconds : 0.0);
 }
 bool FastForward() { return g_fastForward; }
 
@@ -338,6 +350,7 @@ void OnFixedFrame(double fixedDelta, bool lockstepClock) {
     double now = RealSeconds();
     // After a pause, a load or an alt-tab we're far behind: start over instead of catching up.
     // Fast-forward starts every frame right away.
+    if (g_fastForward) ++g_fastFrames;
     if (held || g_nextFixedFrame == 0.0 || now - g_nextFixedFrame > 0.1 || g_fastForward) g_nextFixedFrame = now;
     while (now < g_nextFixedFrame) {
         if (g_nextFixedFrame - now > 0.002) {

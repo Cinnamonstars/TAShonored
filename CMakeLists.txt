@@ -63,8 +63,10 @@ add_library(TAShonored SHARED
     src/dll/panel_practice.cpp
     src/dll/panel_settings.cpp
     src/dll/panel_tas.cpp
+    src/dll/panel_editor.cpp
     src/dll/pickups.cpp
     src/dll/triggers.cpp
+    src/dll/kismet.cpp
     src/dll/time_control.cpp
     src/dll/hotkeys.cpp
     src/dll/settings.cpp
@@ -75,7 +77,9 @@ add_library(TAShonored SHARED
     src/dll/savefiles.cpp
     src/dll/determinism.cpp
     src/dll/input_hook.cpp
-    src/dll/replay.cpp)
+    src/dll/replay.cpp
+    src/dll/keynames.cpp
+    src/dll/tasinputs_edit.cpp)
 target_link_libraries(TAShonored PRIVATE imgui minhook d3d9)
 target_compile_definitions(TAShonored PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX
@@ -86,3 +90,13 @@ target_compile_options(TAShonored PRIVATE /W4 /permissive-)
 add_executable(TAShonoredLoader src/loader/main.cpp)
 target_compile_definitions(TAShonoredLoader PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(TAShonoredLoader PRIVATE /W4 /permissive-)
+
+# --- TasInputsCheck.exe: a developer tool that tests the input editor's file model on real
+# recordings, outside the game (round trips, key reads, edit and undo). Not shipped.
+add_executable(TasInputsCheck
+    tools/tasinputs_check/main.cpp
+    src/dll/tasinputs_edit.cpp
+    src/dll/keynames.cpp)
+target_include_directories(TasInputsCheck PRIVATE src/dll)
+target_compile_definitions(TasInputsCheck PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_compile_options(TasInputsCheck PRIVATE /W4 /permissive-)

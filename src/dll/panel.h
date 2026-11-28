@@ -50,4 +50,12 @@ void DrawPracticeTab(const game::PlayerSnapshot& p, bool interactive);
 void DrawTasTab(bool interactive);
 void DrawSettingsTab(bool interactive, const FrameStats& stats);
 
+// The input editor (panel_editor.cpp, devlog section 18): its own window, opened from the TAS tab
+// with a recording. A piano roll of the recording's frames: click or drag cells to hold keys,
+// drag the mouse columns to change the movement, insert or delete frames, then save the result as
+// a new file, or save and replay it up to the selected frame.
+void OpenEditor(const std::wstring& path);
+bool EditorOpen();
+void DrawEditor(bool interactive);
+
 }  // namespace tas::panel

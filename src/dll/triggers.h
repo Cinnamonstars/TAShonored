@@ -14,6 +14,9 @@
 // transformed by the component's LocalToWorld), a trigger as its cylinder. Shapes are read once
 // per actor; the list is refreshed every two seconds, as streaming levels come and go.
 // Disabled ones (no collision, or switched off) are drawn faint. Devlog section 14.
+//
+// Triggers whose Kismet events lead to a map change are magenta and labeled with the map, and so
+// are interactables (doors, boats) whose "used" event does, as a ring (kismet.h, devlog section 16).
 namespace tas::triggers {
 
 enum class Category { Triggers, Blocking, PainWater, Streaming, Count };

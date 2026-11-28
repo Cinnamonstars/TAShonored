@@ -112,6 +112,33 @@ live in `CLAUDE.local.md` (not committed).
   BrushAggGeom.ConvexElems transformed by LocalToWorld, diagonals of flat faces dropped, checked
   against PrimitiveComponent.Bounds (falls back to that box). Faint = bCollideActors off (or
   disabled). Settings [Pickups], [Triggers].
+- `src/dll/kismet.cpp`: does an actor's Kismet lead to a map change (devlog section 16; render
+  thread, called from triggers.cpp's scan).
+  - It follows Actor.GeneratedEvents through SequenceOp.OutputLinks, memoized per op.
+  - The links it follows itself: remote events (an index per level script, built from
+    ParentSequence and SequenceObjects), Sequence ops (into their SequenceActivated events),
+    FinishSequence (to the parent's outputs).
+  - What counts: PrepareMapChange (MainLevelName), CommitMapChange (a lone commit takes the
+    level's single prepared map), NotifyMissionEnd / ShowMissionStats, and ConsoleCommand
+    "open <map>".
+  - Measured: no trigger volume changes the map. Doors are DishonoredUsableObject +
+    DisSeqEvent_Used → Prepare/CommitMapChange. Mission ends are a conversation choice:
+    DisDialogOneShot's DisSeqEvent_DialogOutputs.
+  - Triggers and volumes count all their events. Other actors (interactables) count only
+    SeqEvent_Used, DisSeqEvent_Used, DisSeqEvent_Interact and DisSeqEvent_DialogOutputs, and are
+    drawn as a ring at Actor.Location.
+  - A conversation is drawn at its speaker's feet instead. It reads DisDialogOneShot.m_MeSpeaker
+    +0x254: nickname FName +0, m_pSpawner +8, m_pAttachedActor +0xC, m_pVoiceData +0x10. The
+    speaker is found at each scan, in this order:
+    - the attached actor, unless it's a spawner (Samuel's is);
+    - the DishonoredNPCPawn whose m_SpawnerInfo.m_DialogOneShots (+0xC84, 8-byte entries,
+      m_pOneShot +0) has that voice data;
+    - DishonoredSpawner.m_SpawnedPawns +0x264 (probably empty for Samuel);
+    - the spawner itself.
+  - Drawn magenta with "-> <map>"; faint with "(event off)" when every event is off (bEnabled)
+    or used up (MaxTriggerCount).
+- `src/dll/overlay.cpp` skips all world drawing while `timectl::FastForward()` is on, with a
+  FAST-FORWARD banner (devlog section 17). `SetFastForward(false)` logs the frames per second.
 - `src/dll/noblind.cpp`: naked-asm MinHook detour at 0x6C5C0A that caps the fade overlay alpha
   [ebp-58h]. It runs after the game's own fade logic, unlike the CE table (see devlog section 5).
 - `src/dll/determinism.cpp`: research tools, 1.2 only. Hooks appUpdateTimeAndHandleMaxTickRate
@@ -171,8 +198,32 @@ live in `CLAUDE.local.md` (not committed).
     to frame") run `timectl::SetFastForward` until it, then `timectl::Pause`. Fast-forward also
     covers the quickload fade-out, until OnLoadStart or at most 10 s. Lines in .tasinputs can be
     any length (a frame after a pause had 11,593 chars of mouse-wheel events).
+- **Input editor** (devlog section 18).
+  - `src/dll/tasinputs_edit.cpp` is the file model, with no game access. It keeps lines per frame
+    and a piano roll (held per key column and frame, the mouse axes).
+  - Measured format facts:
+    - a key press is `K <key> Pressed | C <char>` (lowercase, capital with Shift; shifted digits
+      get no C);
+    - mouse buttons get `Pressed | Repeat`, then a Repeat every held frame, after MouseX/MouseY;
+    - keys lines: held = FF80, bit 0 = toggle, flipping per press.
+  - Edits change only what they change: the held bits where the held state changed, and the
+    toggle flipped from an added or removed press. The file's reads stay otherwise (they jump at
+    a take over).
+  - Unedited files are written back byte-identical (CRLF kept). Edited files drop checks from
+    `firstEdited` on and get `edit=<source> <frame>`.
+  - `src/dll/keynames.cpp`: the UE3 key name ↔ VK table, shared with replay.cpp.
+  - `src/dll/panel_editor.cpp`: the ImGui window, opened by the TAS tab's Edit button. Mouse
+    only:
+    - paint cells; drag MouseX/MouseY;
+    - Insert before / Delete from here;
+    - Save as new (`<stem>-edit<n>`, never overwrites);
+    - Replay to here = save, select it, pause-at = selected frame, ToggleReplay.
+    It's unusable while a fixed-step replay is paused (nothing is drawn).
+  - `tools/tasinputs_check` (`TasInputsCheck.exe`, dev only) tests the model on every recording:
+    round trip, key reads vs events, edit+undo identity, consistency after edits. `--hold`
+    makes one edit to a file.
 - `time_control.cpp` fast-forward: no pacing between fixed-step frames. Only replay.cpp uses it;
-  live play must never be sped up. It's limited by drawing (~1.2-1.5x at 250 fps). Skipping drawing
+  live play must never be sped up. It's limited by the game's drawing (1.6-2.1x at 250 fps once our world drawing is skipped). Skipping drawing
   or time dilation would desync.
 - While paused in fixed-step mode the game thread is held, so nothing is drawn and the overlay
   (drawn in Present) can't be clicked; hotkeys still work.

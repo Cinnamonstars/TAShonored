@@ -117,6 +117,13 @@ void DrawInputs(bool interactive) {
             }
             ImGui::SameLine();
             if (ImGui::Button(("Replay" + KeyHint(Action::ReplayInputs) + "##play").c_str())) replay::ToggleReplay();
+            if (selected < int(files.size())) {  // the input editor (panel_editor.cpp), in its own window
+                ImGui::SameLine();
+                if (ImGui::Button("Edit##edit")) {
+                    std::wstring name(files[selected].begin(), files[selected].end());  // our file names are ASCII
+                    OpenEditor(replay::RecordingsFolder() + L"\\" + name);
+                }
+            }
             // Where the selected recording starts, and whether Replay loads that for you.
             if (selected < int(files.size())) {
                 std::string start = replay::StartSaveOf(files[selected]);
