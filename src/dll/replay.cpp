@@ -45,13 +45,26 @@ std::atomic<bool> g_replayRequested{false};  // ToggleReplay from the panel: han
 std::atomic<bool> g_takeOverRequested{false};  // TakeOver(): handled at the next frame (game thread)
 std::atomic<int> g_takeOverAtEnd{-1};          // [Replay] TakeOverAtEnd; -1 until Tick() has read it
 std::atomic<uint32_t> g_framesSoFar{0};
-char g_lastFile[96] = "";
-std::atomic<bool> g_lastFileReady{false};
 
-void SetLastFile(const std::string& name) {
-    g_lastFileReady = false;
-    strcpy_s(g_lastFile, name.c_str());
-    g_lastFileReady = true;
+// The last recording (its name for the panel, its full path for Rewind) and the recording being
+// replayed. Written on the game and hotkey threads, read by the panel.
+std::mutex g_pathsLock;
+std::string g_lastFile;
+std::wstring g_lastPath;
+std::wstring g_replayPath;
+
+void SetLastFile(const std::string& name, const std::wstring& path) {
+    std::lock_guard lock(g_pathsLock);
+    g_lastFile = name;
+    g_lastPath = path;
+}
+std::wstring LastPath() {
+    std::lock_guard lock(g_pathsLock);
+    return g_lastPath;
+}
+std::wstring ReplayPath() {
+    std::lock_guard lock(g_pathsLock);
+    return g_replayPath;
 }
 
 constexpr uint32_t kFnvOffset = 2166136261u;
@@ -66,9 +79,18 @@ std::string Lower(std::string s) {
     return s;
 }
 
-std::wstring ReplayDir() { return paths::DataFile(L"replays"); }
+// Recordings are kept per mission and map: replays\<mission>\<map> (paths.h). This is the folder
+// for where the game is now.
+std::wstring CurrentDir() { return paths::RecordingsDir(game::CurrentMission(), game::LevelName()); }
 
 std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }  // ASCII file names
+
+// The file name part of a path ("rec-....tasinputs"); our names are ASCII.
+std::string NameOf(const std::wstring& path) {
+    std::string name;
+    for (size_t i = path.find_last_of(L'\\') + 1; i < path.size(); ++i) name.push_back(char(path[i]));
+    return name;
+}
 
 // The engine's name for a Windows virtual key, for the keys TAShonored's hotkeys can use.
 std::string UnrealKeyName(int vk) {
@@ -296,10 +318,11 @@ void MaybeFlushToDisk() {
     }
 }
 
-// Opens replays\<fileName> for writing. The writer starts over at frame 0.
+// Opens <the current mission and map's folder>\<fileName> for writing. The writer starts over at
+// frame 0.
 bool OpenOutput(const std::string& fileName) {
-    std::wstring dir = ReplayDir();
-    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring dir = CurrentDir();
+    paths::EnsureDir(dir);
     g_filePath = dir + L"\\" + Widen(fileName);
     if (_wfopen_s(&g_file, g_filePath.c_str(), L"w") || !g_file) {
         g_file = nullptr;
@@ -327,6 +350,9 @@ void WriteHeader(const SYSTEMTIME& t) {
     fprintf(g_file, "created=%04d-%02d-%02d %02d:%02d:%02d\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
             t.wSecond);
     fprintf(g_file, "map=%s\n", game::LevelName().c_str());
+    game::MissionInfo mission = game::ReadMission();
+    fprintf(g_file, "mission=%d\n", game::CurrentMission());  // 0 = Dishonored ... 8; -1 unknown
+    if (mission.valid) fprintf(g_file, "difficulty=%d\n", int(mission.difficulty));  // 0 Easy ... 3 Very Hard
     if (p.valid) {
         fprintf(g_file, "start=%.9g %.9g %.9g %d %d\n", p.position.x, p.position.y, p.position.z,
                 p.view.rotation.yaw, p.view.rotation.pitch);
@@ -347,6 +373,9 @@ void WriteHeader(const SYSTEMTIME& t) {
             "# \"branch=<file> <frame>\" = a take over: the frames before it were replayed from that file.\n");
 }
 
+// The final path of the open file: its final name, in the folder it's being written in.
+std::wstring FinalPath() { return g_filePath.substr(0, g_filePath.find_last_of(L'\\') + 1) + Widen(g_finalName); }
+
 // Closes the open file. Kept: it gets its end line and its final name (a branch is renamed
 // from .part). Not kept (a replay's own recording without a take over): deleted.
 // Returns the number of frames it had.
@@ -364,7 +393,7 @@ uint32_t CloseOutput(bool keep, const char* why) {
     if (!keep) {
         DeleteFileW(g_filePath.c_str());
     } else {
-        std::wstring finalPath = ReplayDir() + L"\\" + Widen(g_finalName);
+        std::wstring finalPath = FinalPath();
         if (finalPath != g_filePath && !MoveFileW(g_filePath.c_str(), finalPath.c_str())) {
             LOG("Could not rename the recording to %s (error %lu); it's still the .part file", g_finalName.c_str(),
                 GetLastError());
@@ -403,7 +432,7 @@ void StartRecording() {
     g_finalName = name;
     g_isShadow = false;
     g_branchOf.clear();
-    SetLastFile(name);
+    SetLastFile(name, g_filePath);
     WriteHeader(t);
     g_framesSoFar = 0;
     SetStatus([](ReplayStatus& s) { s.takeOverFrame = -1; });  // not a branch
@@ -439,7 +468,9 @@ struct Checkpoint {
 // A parsed recording. Built on the hotkey thread, then only read (by the game thread), so it
 // needs no lock: it's handed over as a shared_ptr to a const object.
 struct Recording {
-    std::string file, map;
+    std::wstring path;
+    std::string file, map;  // file = the name part of path
+    int32_t mission = -1;   // 0 = Dishonored ... 8; -1 = not in the file (older recordings) or unknown
     bool hasStart = false;
     float start[3]{};
     bool hasLoad = false;
@@ -534,13 +565,15 @@ bool ParseEvent(const std::string& text, Event& e, std::string& error) {
 
 // Reads a .tasinputs file. Unknown lines are skipped, so files can carry notes. Errors name the
 // line, because people will edit these files by hand.
-std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& error) {
+std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& error) {
+    std::string file = NameOf(path);
     FILE* f = nullptr;
-    if (_wfopen_s(&f, (ReplayDir() + L"\\" + Widen(file)).c_str(), L"r") || !f) {
+    if (_wfopen_s(&f, path.c_str(), L"r") || !f) {
         error = "can't open " + file;
         return nullptr;
     }
     auto rec = std::make_shared<Recording>();
+    rec->path = path;
     rec->file = file;
     uint32_t endFrames = 0, maxFrame = 0;
     bool anyFrame = false;
@@ -637,6 +670,8 @@ std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& e
             if (sscanf_s(line.c_str() + 4, "%u %f", &frame, &fps) == 2) rec->fpsChanges.emplace_back(frame, fps);
         } else if (line.rfind("map=", 0) == 0) {
             rec->map = line.substr(4);
+        } else if (line.rfind("mission=", 0) == 0) {
+            rec->mission = int32_t(std::strtol(line.c_str() + 8, nullptr, 10));
         } else if (line.rfind("start=", 0) == 0) {
             int32_t yaw, pitch;
             rec->hasStart = sscanf_s(line.c_str() + 6, "%f %f %f %d %d", &rec->start[0], &rec->start[1],
@@ -687,15 +722,18 @@ std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& e
     return rec;
 }
 
-// The recordings list for the panel (newest first: the names start with the date and time).
+// The recordings list for the panel: the current mission and map's folder (newest first: the
+// names start with the date and time).
 std::mutex g_listLock;
 std::vector<std::string> g_list;
+std::wstring g_listDir;  // the folder g_list came from
 int g_selected = 0;
 
 void ScanRecordings() {
+    std::wstring dir = CurrentDir();
     std::vector<std::string> names;
     WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW((ReplayDir() + L"\\*.tasinputs").c_str(), &found);
+    HANDLE search = FindFirstFileW((dir + L"\\*.tasinputs").c_str(), &found);
     if (search != INVALID_HANDLE_VALUE) {
         do {
             std::string name;
@@ -712,6 +750,7 @@ void ScanRecordings() {
     std::lock_guard lock(g_listLock);
     std::string current = g_selected >= 0 && g_selected < int(g_list.size()) ? g_list[g_selected] : std::string();
     g_list = std::move(names);
+    g_listDir = dir;
     g_selected = 0;
     for (int i = 0; i < int(g_list.size()); ++i) {
         if (g_list[i] == current) g_selected = i;
@@ -733,7 +772,9 @@ short g_replayKeys[256]{};
 bool g_haveCursor = false;
 POINT g_replayCursor{};
 std::set<std::pair<int32_t, int32_t>> g_heldKeys;  // keys the replay has pressed and not released
-int32_t g_rngDriftFrame = -1, g_desyncFrame = -1;
+int32_t g_rngDriftFrame = -1, g_desyncFrame = -1, g_viewFrame = -1;
+float g_distance = 0.0f, g_maxDistance = 0.0f;  // how far off the player is now / at most
+int32_t g_maxViewDiff = 0;                       // camera yaw or pitch, at most (rotation units)
 
 // Key events for the next UWindowsClient::Tick: the held-key fixes after a replay ends or is
 // taken over (see ReconcileHeldKeys).
@@ -757,7 +798,7 @@ std::atomic<int32_t> g_quickloadKey{-1};
 std::atomic<bool> g_rewindRequested{false};
 std::atomic<float> g_rewindSeconds{2.0f};  // [Replay] RewindSeconds
 bool g_rewindWaiting = false;
-std::string g_rewindFile;
+std::wstring g_rewindPath;
 int64_t g_rewindFrom = -1;  // the frame to go back from (-1 = the recording's end)
 double g_rewindAskedAt = 0.0;
 double g_rewindLoadDeadline = 0.0;  // fast-forward until the quickload's loading screen, at most until then
@@ -862,13 +903,19 @@ void FinishReplay(const char* why) {
     if (!g_playing) return;
     std::shared_ptr<const Recording> rec = g_playing;
     uint32_t frames = rec->frames;
-    LOG("Replay stopped (%s) at frame %u of %u: %s", why, g_frame, frames,
-        g_desyncFrame >= 0     ? ("player desync from frame " + std::to_string(g_desyncFrame)).c_str()
-        : g_rngDriftFrame >= 0 ? ("in sync (random numbers drift from frame " + std::to_string(g_rngDriftFrame) + ")").c_str()
-                               : "in sync");
+    std::string result = g_desyncFrame >= 0 ? "player desync from frame " + std::to_string(g_desyncFrame) +
+                                                  " (at most " + std::to_string(g_maxDistance) + " units off)"
+                         : g_viewFrame >= 0 ? "player in sync, camera off from frame " + std::to_string(g_viewFrame) +
+                                                  " (at most " + std::to_string(g_maxViewDiff) + " rotation units)"
+                         : g_rngDriftFrame >= 0
+                             ? "in sync (random numbers drift from frame " + std::to_string(g_rngDriftFrame) + ")"
+                             : "in sync";
+    LOG("Replay stopped (%s) at frame %u of %u: %s", why, g_frame, frames, result.c_str());
     char toast[128];
     if (g_desyncFrame >= 0) {
         snprintf(toast, sizeof(toast), "Replay ended: DESYNC from frame %d", g_desyncFrame);
+    } else if (g_viewFrame >= 0) {
+        snprintf(toast, sizeof(toast), "Replay ended: player in sync, camera off from frame %d", g_viewFrame);
     } else {
         snprintf(toast, sizeof(toast), "Replay ended: in sync (%u frames)", g_frame);
     }
@@ -904,15 +951,20 @@ void StartReplay() {
     std::memset(g_replayKeys, 0, sizeof(g_replayKeys));
     g_haveCursor = false;
     g_heldKeys.clear();
-    g_rngDriftFrame = g_desyncFrame = -1;
+    g_rngDriftFrame = g_desyncFrame = g_viewFrame = -1;
+    g_distance = g_maxDistance = 0.0f;
+    g_maxViewDiff = 0;
 
     // Is this the same situation the recording started from? Mismatches are warnings: the
     // checkpoints will show whether it matters.
     std::string warning;
     std::string map = game::LevelName();
     uint32_t loadCalls = 0, loadHash = 0;
+    int32_t mission = game::CurrentMission();
     if (!rec.map.empty() && Lower(rec.map) != Lower(map)) {
         warning = "recorded in " + rec.map + ", this is " + map;
+    } else if (rec.mission >= 0 && mission >= 0 && rec.mission != mission) {
+        warning = "recorded in another mission (" + std::string(game::MissionName(rec.mission) ? game::MissionName(rec.mission) : "?") + ")";
     } else if (rec.hasLoad && determinism::LastLoadRng(loadCalls, loadHash) &&
                (loadCalls != rec.loadCalls || loadHash != rec.loadHash)) {
         warning = "this load differs from the recording's (a different save?)";
@@ -962,24 +1014,36 @@ void CompareCheckpoint(const Checkpoint& c, const game::PlayerSnapshot& p) {
         g_rngDriftFrame = int32_t(g_frame);
         LOG("Replay: random numbers differ from frame %u on (the player may still be in sync)", g_frame);
     }
-    if (g_desyncFrame >= 0) return;
-    bool same = c.valid == p.valid;
-    float distance = 0.0f;
-    if (same && c.valid) {
+    // Every frame is compared, also after a first difference, so the panel can say how far off
+    // things are now and at most. The player (position, velocity) and the camera (yaw, pitch) are
+    // told apart: the camera alone can be a unit off after a camera shake drew other random numbers
+    // (devlog section 9) while the player is still exactly where the recording was.
+    bool body = c.valid == p.valid;
+    int32_t viewDiff = 0;
+    g_distance = 0.0f;
+    if (body && c.valid) {
         float dx = p.position.x - c.pos[0], dy = p.position.y - c.pos[1], dz = p.position.z - c.pos[2];
-        distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        g_distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         // Exact comparison on purpose: a deterministic replay matches to the last bit.
-        same = p.position.x == c.pos[0] && p.position.y == c.pos[1] && p.position.z == c.pos[2] &&
-               p.velocity.x == c.vel[0] && p.velocity.y == c.vel[1] && p.velocity.z == c.vel[2] &&
-               p.view.rotation.yaw == c.yaw && p.view.rotation.pitch == c.pitch;
+        body = p.position.x == c.pos[0] && p.position.y == c.pos[1] && p.position.z == c.pos[2] &&
+               p.velocity.x == c.vel[0] && p.velocity.y == c.vel[1] && p.velocity.z == c.vel[2];
+        viewDiff = std::max(std::abs(p.view.rotation.yaw - c.yaw), std::abs(p.view.rotation.pitch - c.pitch));
     }
-    if (!same) {
-        g_desyncFrame = int32_t(g_frame);
-        LOG("Replay: DESYNC at frame %u: position off by %.3f units (recorded %.3f %.3f %.3f, now %.3f %.3f %.3f), "
-            "view recorded %d %d, now %d %d",
-            g_frame, distance, c.pos[0], c.pos[1], c.pos[2], p.position.x, p.position.y, p.position.z, c.yaw,
-            c.pitch, p.view.rotation.yaw, p.view.rotation.pitch);
-        SetStatus([&](ReplayStatus& s) { s.desyncDistance = distance; });
+    if (!body) {
+        g_maxDistance = std::max(g_maxDistance, g_distance);
+        if (g_desyncFrame < 0) {
+            g_desyncFrame = int32_t(g_frame);
+            LOG("Replay: DESYNC at frame %u: position off by %.3f units (recorded %.3f %.3f %.3f, now %.3f %.3f %.3f)",
+                g_frame, g_distance, c.pos[0], c.pos[1], c.pos[2], p.position.x, p.position.y, p.position.z);
+        }
+    }
+    if (viewDiff) {
+        g_maxViewDiff = std::max(g_maxViewDiff, viewDiff);
+        if (g_viewFrame < 0) {
+            g_viewFrame = int32_t(g_frame);
+            LOG("Replay: camera differs from frame %u: recorded yaw %d pitch %d, now %d %d", g_frame, c.yaw, c.pitch,
+                p.view.rotation.yaw, p.view.rotation.pitch);
+        }
     }
 }
 
@@ -1015,7 +1079,7 @@ bool TakeOverNow(const Recording& rec, bool atEnd) {
     g_replayStarted = false;
     determinism::SetFpsOverride(0.0f);  // from the next frame the fps follows the cap again (the replayed binds set it)
     g_mode = Mode::Recording;           // the determinism settings stay forced: it's a recording now
-    SetLastFile(g_finalName);
+    SetLastFile(g_finalName, FinalPath());
     g_frameRunning = true;
     WriteCheckpoint(game::ReadPlayer());  // the first frame of your own input
     g_framesSoFar = first + 1;
@@ -1071,12 +1135,15 @@ void OnFrameReplaying(bool takeOverAsked) {
     }
     // The fixed step's fps for the *next* frame: the engine picks it before this hook runs.
     determinism::SetFpsOverride(FpsAt(rec, g_frame + 1));
-    int32_t drift = g_rngDriftFrame, desync = g_desyncFrame;
     uint32_t frame = g_frame;
     SetStatus([&](ReplayStatus& s) {
         s.frame = frame;
-        s.rngDriftFrame = drift;
-        s.desyncFrame = desync;
+        s.rngDriftFrame = g_rngDriftFrame;
+        s.desyncFrame = g_desyncFrame;
+        s.desyncDistance = g_distance;
+        s.maxDistance = g_maxDistance;
+        s.viewFrame = g_viewFrame;
+        s.maxViewDiff = g_maxViewDiff;
     });
     if (g_pauseAt >= 0 && g_frame >= uint32_t(g_pauseAt)) ReachedPauseAt();
 }
@@ -1087,6 +1154,10 @@ bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
     {
         std::lock_guard lock(g_pendingLock);
         g_pending = rec;
+    }
+    {
+        std::lock_guard lock(g_pathsLock);
+        g_replayPath = rec->path;
     }
     g_pendingPauseAt = pauseAt;
     Mode expected = Mode::Idle;
@@ -1128,21 +1199,21 @@ bool SendQuickload() {
 // The rewind's steps on the hotkey thread (see Rewind()).
 void TickRewind() {
     if (g_rewindRequested.exchange(false) && !g_rewindWaiting) {
-        std::string file;
+        std::wstring file;
         int64_t from = -1;
         switch (g_mode.load()) {
             case Mode::Recording:
-                file = LastFile();
+                file = LastPath();
                 g_stopRequested = true;
                 break;
             case Mode::Replaying: {
                 ReplayStatus s = Status();
-                file = s.file;
+                file = ReplayPath();
                 from = s.frame;
                 g_stopRequested = true;
                 break;
             }
-            case Mode::Idle: file = LastFile(); break;
+            case Mode::Idle: file = LastPath(); break;
             default:
                 overlay::Toast("Rewind: cancel the armed recording or replay first");
                 return;
@@ -1151,7 +1222,7 @@ void TickRewind() {
             overlay::Toast("Nothing to rewind yet: record something first");
             return;
         }
-        g_rewindFile = file;
+        g_rewindPath = file;
         g_rewindFrom = from;
         g_rewindWaiting = true;
         g_rewindAskedAt = timectl::RealSeconds();
@@ -1180,7 +1251,7 @@ void TickRewind() {
     }
     g_rewindWaiting = false;
     std::string error;
-    std::shared_ptr<Recording> rec = LoadRecording(g_rewindFile, error);
+    std::shared_ptr<Recording> rec = LoadRecording(g_rewindPath, error);
     if (!rec) {
         LOG("Rewind: %s", error.c_str());
         overlay::Toast(("Can't rewind: " + error).c_str());
@@ -1252,12 +1323,17 @@ void SetPauseAtFrame(int32_t frame) { g_pauseAtFrame = std::max(frame, 0); }
 uint32_t FramesIn(const std::string& file) {
     // The panel asks every frame, so known lengths are kept. A finished recording ends with
     // "end=<frames>" and a "# stopped" line; read just the file's last bytes.
+    std::wstring path;
+    {
+        std::lock_guard listLock(g_listLock);
+        path = g_listDir + L"\\" + Widen(file);
+    }
     static std::mutex lock;
-    static std::unordered_map<std::string, uint32_t> known;
+    static std::unordered_map<std::wstring, uint32_t> known;
     std::lock_guard guard(lock);
-    if (auto found = known.find(file); found != known.end()) return found->second;
+    if (auto found = known.find(path); found != known.end()) return found->second;
     FILE* f = nullptr;
-    if (_wfopen_s(&f, (ReplayDir() + L"\\" + Widen(file)).c_str(), L"rb") || !f) return 0;
+    if (_wfopen_s(&f, path.c_str(), L"rb") || !f) return 0;
     char tail[513] = {};
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
@@ -1269,7 +1345,7 @@ uint32_t FramesIn(const std::string& file) {
     for (const char* p = tail; (p = std::strstr(p, "end=")) != nullptr; p += 4) {
         frames = uint32_t(std::strtoul(p + 4, nullptr, 10));  // the last one counts
     }
-    if (frames) known[file] = frames;  // a file without its end line may still be written
+    if (frames) known[path] = frames;  // a file without its end line may still be written
     return frames;
 }
 
@@ -1281,7 +1357,10 @@ void ToggleTakeOverAtEnd() {
     settings::SetBool(L"Replay", L"TakeOverAtEnd", on == 1);
 }
 
-std::string LastFile() { return g_lastFileReady ? std::string(g_lastFile) : std::string(); }
+std::string LastFile() {
+    std::lock_guard lock(g_pathsLock);
+    return g_lastFile;
+}
 uint32_t RecordedFrames() { return g_framesSoFar; }
 
 std::vector<std::string> Recordings(bool rescan) {
@@ -1303,6 +1382,37 @@ ReplayStatus Status() {
     return g_status;
 }
 
+void MoveOldFiles() {
+    // Recordings made before the mission folders sit directly in replays\. Each goes to the folder
+    // of its map= line (and mission= line, which older files don't have; then the map decides,
+    // and hub maps go to "Other").
+    std::wstring root = paths::DataFile(L"replays");
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((root + L"\\*.tasinputs").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    int moved = 0;
+    do {
+        std::wstring from = root + L"\\" + found.cFileName;
+        std::string map;
+        int32_t mission = -1;
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, from.c_str(), L"r") || !f) continue;
+        char line[256];
+        for (int i = 0; i < 20 && fgets(line, sizeof(line), f); ++i) {  // the header is at the top
+            line[strcspn(line, "\r\n")] = 0;
+            if (std::strncmp(line, "map=", 4) == 0) map = line + 4;
+            if (std::strncmp(line, "mission=", 8) == 0) mission = int32_t(std::strtol(line + 8, nullptr, 10));
+        }
+        fclose(f);
+        if (map.empty()) continue;
+        if (mission < 0) mission = game::MissionOfMap(map);
+        std::wstring dir = paths::RecordingsDir(mission, map);
+        if (paths::EnsureDir(dir) && MoveFileW(from.c_str(), (dir + L"\\" + found.cFileName).c_str())) ++moved;
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    if (moved) LOG("Moved %d recordings into mission and map folders", moved);
+}
+
 void Tick() {
     if (g_takeOverAtEnd.load() < 0) {  // first call: the settings' starting values
         g_rewindSeconds = std::clamp(settings::GetFloat(L"Replay", L"RewindSeconds", 2.0f), 0.0f, 3600.0f);
@@ -1311,6 +1421,12 @@ void Tick() {
         g_takeOverAtEnd.compare_exchange_strong(unread, on);
     }
     TickRewind();
+    // A new map or mission: the list shows that folder's recordings.
+    static std::wstring listedDir;
+    if (std::wstring dir = CurrentDir(); dir != listedDir) {
+        listedDir = dir;
+        ScanRecordings();
+    }
     if (!g_replayRequested.exchange(false)) return;
     Mode mode = g_mode;
     if (mode == Mode::ArmedReplay) {
@@ -1336,14 +1452,14 @@ void Tick() {
     }
     if (mode != Mode::Idle) return;  // recording: finish that first
 
-    std::string file;
+    std::wstring file;
     {
         ScanRecordings();
         std::lock_guard lock(g_listLock);
-        if (g_selected >= 0 && g_selected < int(g_list.size())) file = g_list[g_selected];
+        if (g_selected >= 0 && g_selected < int(g_list.size())) file = g_listDir + L"\\" + Widen(g_list[g_selected]);
     }
     if (file.empty()) {
-        overlay::Toast("No recordings yet");
+        overlay::Toast("No recordings for this map yet");
         return;
     }
     std::string error;

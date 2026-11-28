@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <mutex>
@@ -313,6 +314,105 @@ PlayerSnapshot ReadPlayer() {
     }
     s.valid = true;
     return s;
+}
+
+MissionInfo ReadMission() {
+    MissionInfo m;
+    if (!g_offsets) return m;
+    // DishonoredGameInfo through LiveSplit's chain (no pawn needed), GEngine from its static pointer.
+    uintptr_t gameInfo = ReadPtr(g_base + g_offsets->missionStatsBase);
+    gameInfo = gameInfo ? ReadPtr(gameInfo + 0x24) : 0;
+    uintptr_t engine = ReadPtr(g_base + g_offsets->enginePtr);
+    int32_t chapterName = -1;
+    if (gameInfo && Read(gameInfo + 0x448, m.number) && Read(gameInfo + 0x444, m.difficulty) &&
+        Read(gameInfo + 0x44C, chapterName)) {
+        m.chapter = NameFromIndex(chapterName);
+        m.valid = true;
+    }
+    if (engine) {
+        Read(engine + 0x784, m.saveSlot);
+        Read(engine + 0x79C, m.pendingMissionStartSlot);
+        Read(engine + 0x70C, m.presenceChapter);
+    }
+    return m;
+}
+
+// The main menu's Missions list (DishonoredGameInfo.m_MissionNames). Measured: the game's mission
+// number is this list's index (0 Dishonored in L_Prison_P, 1 in L_Streets1_P, 4 in L_Boyle_Ext_P),
+// and loading mission N's start loads save slot 2 + N.
+constexpr const char* kMissionNames[] = {
+    "Dishonored",           "High Overseer Campbell",  "House of Pleasure",
+    "The Royal Physician",  "Lady Boyle's Last Party", "Return to the Tower",
+    "The Flooded District", "The Loyalists",           "The Light at the End",
+};
+
+const char* MissionName(int32_t number) {
+    return number >= 0 && number < int32_t(std::size(kMissionNames)) ? kMissionNames[number] : nullptr;
+}
+
+int32_t MissionOfMap(const std::string& map) {
+    // From the game's mission map lists (DefaultGame.ini m_MissionsGame), without the hub maps.
+    struct Entry {
+        const char* map;
+        int32_t mission;
+    };
+    static constexpr Entry kMaps[] = {
+        {"L_Tower_P", 0},          {"L_Prison_P", 0},          {"L_PrsnSewer_P", 0},
+        {"L_Streets1_P", 1},       {"L_Distillery_P", 1},      {"L_Galvani1_P", 1},
+        {"L_Ovrsr_P", 1},          {"L_Ovrsr_Kennel_P", 1},    {"L_Ovrsr_Back_P", 1},
+        {"L_Streets2_P", 2},       {"L_Distillery2_P", 2},     {"L_Galvani2_P", 2},
+        {"L_ArtDealer_P", 2},      {"L_Brothel_P", 2},         {"L_Bridge_Part1a_P", 3},
+        {"L_Bridge_Part1b_P", 3},  {"L_Bridge_Part1c_P", 3},   {"L_Bridge_Part2_P", 3},
+        {"L_Boyle_Ext_P", 4},      {"L_Boyle_Int_P", 4},       {"L_TowerRtrn_Yard_P", 5},
+        {"L_TowerRtrn_Int_P", 5},  {"L_Flooded_FIntro_P", 6},  {"L_Flooded_FStreets_P", 6},
+        {"L_Flooded_FAssassins_P", 6}, {"L_Flooded_FGate_P", 6}, {"L_Flooded_FRefinery_P", 6},
+        {"L_Streetsewer_P", 6},    {"L_Pub_Assault_P", 7},     {"L_Isl_LowChaos_P", 8},
+        {"L_Isl_HighChaos_P", 8},  {"L_LightH_LowChaos_P", 8}, {"L_LightH_HighChaos_P", 8},
+    };
+    for (const Entry& e : kMaps) {
+        if (_stricmp(e.map, map.c_str()) == 0) return e.mission;  // map names come in either case
+    }
+    return -1;
+}
+
+int32_t CurrentMission() {
+    std::string map = LevelName();
+    if (int32_t own = MissionOfMap(map); own >= 0) return own;
+    MissionInfo m = ReadMission();
+    if (!m.valid || !MissionName(m.number)) return -1;
+    // Hub maps: the Hound Pits pub at any time of day, and the Outsider's dream after the prison.
+    bool hub = _strnicmp(map.c_str(), "L_Pub_", 6) == 0 || _stricmp(map.c_str(), "L_OutsiderDream_P") == 0;
+    return hub && MissionName(m.number + 1) ? m.number + 1 : m.number;
+}
+
+std::string BindingCommand(const char* name) {
+    if (!g_offsets) return {};
+    // PlayerController (pawn -> Controller) -> PlayerInput (+0x464). Input.Bindings is a TArray at
+    // +0x68, BaseBindings at +0x74. A KeyBind is 0x18 bytes: Name (FName) at +0, Command (FString:
+    // wchar_t data, count with the terminating 0, capacity) at +8.
+    uintptr_t pawn = ReadPtr(g_base + g_offsets->playerPtr);
+    uintptr_t controller = pawn ? ReadPtr(pawn + g_offsets->controller) : 0;
+    uintptr_t input = controller ? ReadPtr(controller + 0x464) : 0;
+    if (!input) return {};
+    for (uint32_t list : {0x68u, 0x74u}) {
+        uintptr_t data = ReadPtr(input + list);
+        int32_t count = 0;
+        if (!data || !Read(input + list + 4, count) || count < 0 || count > 4096) continue;
+        for (int32_t i = 0; i < count; ++i) {
+            uintptr_t bind = data + uintptr_t(i) * 0x18;
+            int32_t nameIndex = -1;
+            if (!Read(bind, nameIndex) || _stricmp(NameFromIndex(nameIndex).c_str(), name) != 0) continue;
+            uintptr_t text = ReadPtr(bind + 8);
+            int32_t length = 0;
+            wchar_t command[64]{};
+            if (!text || !Read(bind + 12, length) || length <= 0) return {};
+            SafeCopy(command, text, sizeof(wchar_t) * size_t(std::min(length, 63)));
+            std::string result = list == 0x68 ? "Bindings: " : "BaseBindings: ";
+            for (wchar_t* c = command; *c; ++c) result.push_back(char(*c));
+            return result;
+        }
+    }
+    return {};
 }
 
 bool CaptureState(SavedState& out) {

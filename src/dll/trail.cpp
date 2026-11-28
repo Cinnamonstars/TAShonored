@@ -62,6 +62,7 @@ struct Track {
     std::wstring file;        // the file it was loaded from or saved to ("" if none)
     bool imported = false;
     float finishTime = -1.f;  // run time when the mission stats screen opened; < 0 = not completed
+    int32_t mission = -1;     // the mission it was recorded in (game::CurrentMission); its ghosts folder
 
     float Seconds() const { return points.empty() ? 0.f : points.back().time; }
     bool Completed() const { return finishTime >= 0.f; }
@@ -129,7 +130,7 @@ Track g_current;
 // several places (this list, the ghost) hold the same track; it's freed when none needs it.
 std::vector<std::shared_ptr<const Track>> g_finished;
 std::vector<std::shared_ptr<const Track>> g_best;  // your best completed run from each starting point
-std::set<std::string> g_bestFilesRead;             // start maps whose ghosts\best\ files are loaded
+std::set<std::string> g_bestFilesRead;             // "<mission>/<start map>" whose best files are loaded
 
 // Which ghost to race. See trail.h for the rules.
 enum class GhostMode { Auto, LastAttempt, File };
@@ -188,17 +189,10 @@ void BreakTrail() {
 }
 
 // --- Ghost files ---
-std::wstring GhostDir() {
-    std::wstring dir = paths::DataDir() + L"\\ghosts";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
-}
-
-std::wstring BestDir() {
-    std::wstring dir = GhostDir() + L"\\best";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
-}
+// Ghosts are kept per mission: ghosts\<mission>\, best runs in ghosts\<mission>\best\ (paths.h).
+// The folders are created when a file is written into them.
+std::wstring GhostDir(int32_t mission) { return paths::GhostsDir(mission); }
+std::wstring BestDir(int32_t mission) { return paths::GhostsDir(mission) + L"\\best"; }
 
 std::string Narrow(const std::wstring& w) {
     std::string s;
@@ -321,25 +315,30 @@ bool SameStart(const Track& t, const std::string& map, const game::Vec3& feet) {
            DistanceSquared(t.StartPos(), feet) < kSameStartRadius * kSameStartRadius;
 }
 
-// Reads the ghosts\best\ files that start in `startMap`, once per session.
-void LoadBestFiles(const std::string& startMap) {
-    if (startMap.empty() || !g_bestFilesRead.insert(startMap).second) return;
-    for (const std::wstring& path : FindGhostFiles(BestDir(), startMap, true)) {
+// Reads the mission's best-run files that start in `startMap`, once per session.
+void LoadBestFiles(int32_t mission, const std::string& startMap) {
+    if (startMap.empty() || !g_bestFilesRead.insert(std::to_string(mission) + "/" + startMap).second) return;
+    for (const std::wstring& path : FindGhostFiles(BestDir(mission), startMap, true)) {
         auto track = std::make_shared<Track>();
         if (ReadGhostFile(path, *track, false) && track->Completed() && !track->points.empty()) {
             track->file = path;
+            track->mission = mission;
             g_best.push_back(std::move(track));
         }
     }
 }
 
-// Your fastest completed run from this starting point (and, if given, ending in `finishMap`).
-std::shared_ptr<const Track> FindBest(const std::string& startMap, const game::Vec3& startFeet,
+// Your fastest completed run of `mission` from this starting point (and, if given, ending in
+// `finishMap`).
+std::shared_ptr<const Track> FindBest(int32_t mission, const std::string& startMap, const game::Vec3& startFeet,
                                       const std::string& finishMap) {
-    LoadBestFiles(startMap);
+    LoadBestFiles(mission, startMap);
     std::shared_ptr<const Track> best;
     for (const auto& t : g_best) {
-        if (!SameStart(*t, startMap, startFeet) || (!finishMap.empty() && t->FinishMap() != finishMap)) continue;
+        if (t->mission != mission || !SameStart(*t, startMap, startFeet) ||
+            (!finishMap.empty() && t->FinishMap() != finishMap)) {
+            continue;
+        }
         if (!best || t->finishTime < best->finishTime) best = t;
     }
     return best;
@@ -353,7 +352,8 @@ void SaveBest(const std::shared_ptr<const Track>& previous) {
     wchar_t name[200];
     swprintf_s(name, L"%hs_%d_%d_to_%hs.ghost", best->StartMap().c_str(), int(s.x / 100.0f), int(s.y / 100.0f),
                best->FinishMap().c_str());
-    best->file = BestDir() + L"\\" + name;
+    paths::EnsureDir(BestDir(best->mission));
+    best->file = BestDir(best->mission) + L"\\" + name;
     if (previous) {
         std::erase(g_best, previous);
         if (!previous->file.empty() && previous->file != best->file) DeleteFileW(previous->file.c_str());
@@ -377,7 +377,7 @@ void ChooseGhost(const std::string& map, const game::Vec3& startFeet) {
         return;
     }
     if (g_ghostMode != GhostMode::LastAttempt) {
-        if (auto best = FindBest(map, startFeet, "")) {
+        if (auto best = FindBest(g_current.mission, map, startFeet, "")) {
             g_ghost = best;
             g_ghostLabel = "best run";
             return;
@@ -401,7 +401,7 @@ void ChooseGhost(const std::string& map, const game::Vec3& startFeet) {
 
 void ChooseGhostNow() { ChooseGhost(g_attemptRunning ? g_attemptStartMap : g_lastMap, g_attemptStartPos); }
 
-void ScanGhostFiles() { g_ghostFiles = FindGhostFiles(GhostDir(), g_lastMap, false); }
+void ScanGhostFiles() { g_ghostFiles = FindGhostFiles(GhostDir(game::CurrentMission()), g_lastMap, false); }
 
 int CurrentChoice() {
     if (g_ghostMode == GhostMode::Auto) return 0;
@@ -522,7 +522,7 @@ void CompleteMission() {
     }
     // Your best from this starting point?
     if (!g_current.points.empty()) {
-        auto previous = FindBest(g_current.StartMap(), g_current.StartPos(), g_current.FinishMap());
+        auto previous = FindBest(g_current.mission, g_current.StartMap(), g_current.StartPos(), g_current.FinishMap());
         if (!previous || g_current.finishTime < previous->finishTime) {
             SaveBest(previous);
             if (room()) n += snprintf(text + n, sizeof(text) - n, "  NEW BEST");
@@ -590,7 +590,8 @@ void Export() {
     swprintf_s(name, L"%hs_%04d%02d%02d-%02d%02d%02d_%.1fs%hs.ghost", track->StartMap().c_str(), t.wYear,
                t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
                track->Completed() ? track->finishTime : track->Seconds(), track->Completed() ? "_complete" : "");
-    std::wstring path = GhostDir() + L"\\" + name;
+    paths::EnsureDir(GhostDir(track->mission));
+    std::wstring path = GhostDir(track->mission) + L"\\" + name;
     if (!WriteGhostFile(path, *track)) {
         overlay::Toast("Couldn't write the ghost file");
         return;
@@ -748,6 +749,7 @@ void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens
         g_nextSampleTime = 0.0;
         g_attemptStartMap = map;
         g_attemptStartPos = p.Feet();
+        g_current.mission = game::CurrentMission();  // which ghosts folder this attempt belongs to
         g_runMap.clear();
         ChooseGhost(map, g_attemptStartPos);
         dt = 0.0;
@@ -814,10 +816,36 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer, 
     }
 }
 
+// Moves the *.ghost files in `from` into the mission folders (plus `sub`), by their start map.
+int MoveGhosts(const std::wstring& from, const wchar_t* sub) {
+    int moved = 0;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((from + L"\\*.ghost").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return 0;
+    do {
+        std::wstring file = from + L"\\" + found.cFileName;
+        Track header;
+        if (!ReadGhostFile(file, header, true)) continue;
+        std::wstring dir = paths::GhostsDir(game::MissionOfMap(header.maps.front())) + sub;
+        if (paths::EnsureDir(dir) && MoveFileW(file.c_str(), (dir + L"\\" + found.cFileName).c_str())) ++moved;
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    return moved;
+}
+
 void NewAttempt() { g_newAttemptRequested = true; }
 void StartFresh() { g_freshRequested = true; }
 void ExportGhost() { g_exportRequested = true; }
 void NextGhost() { g_nextGhostRequested = true; }
+void MoveOldFiles() {
+    // Ghosts from before the mission folders: ghosts\*.ghost and ghosts\best\*.ghost. Their start
+    // map decides the mission; hub maps (several missions) go to "Other".
+    std::wstring root = paths::DataDir() + L"\\ghosts";
+    int moved = MoveGhosts(root, L"") + MoveGhosts(root + L"\\best", L"\\best");
+    RemoveDirectoryW((root + L"\\best").c_str());  // only works if it's empty now
+    if (moved) LOG("Moved %d ghost files into mission folders", moved);
+}
+
 void LoadSettings() {
     g_visible = settings::GetBool(L"Trail", L"Show", true);
     g_showBlinks = settings::GetBool(L"Trail", L"ShowBlinks", true);

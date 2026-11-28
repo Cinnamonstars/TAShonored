@@ -16,10 +16,16 @@
 namespace tas::panel {
 namespace {
 
-// The last replay's result, in colour: green in sync, yellow random numbers drifting, red desync.
+// The last replay's result, in colour: green in sync, yellow only the camera or the random numbers
+// differ, red the player is somewhere else.
 void DrawReplayResult(const replay::ReplayStatus& s) {
     if (s.desyncFrame >= 0) {
-        ImGui::TextColored(kBad, "DESYNC from frame %d (player %.1f units off)", s.desyncFrame, s.desyncDistance);
+        ImGui::TextColored(kBad, "DESYNC from frame %d: player %.1f units off now, %.1f at most", s.desyncFrame,
+                           s.desyncDistance, s.maxDistance);
+    } else if (s.viewFrame >= 0) {
+        // 65536 rotation units = 360 degrees.
+        ImGui::TextColored(kWarn, "Player in sync; camera off from frame %d (at most %d units = %.3f degrees)",
+                           s.viewFrame, s.maxViewDiff, s.maxViewDiff * 360.0f / 65536.0f);
     } else if (s.rngDriftFrame >= 0) {
         ImGui::TextColored(kWarn, "Player in sync; random numbers differ from frame %d", s.rngDriftFrame);
     } else {
@@ -82,13 +88,11 @@ void DrawInputs(bool interactive) {
             if (ImGui::Button(("Record from the next load" + KeyHint(Action::RecordInputs) + "##rec").c_str())) {
                 replay::ToggleRecord();
             }
-            // The recording to replay: newest first. The folder is read when the tab is first shown
-            // and again whenever the list opens.
-            static bool scanned = false;
-            std::vector<std::string> files = replay::Recordings(!scanned);
-            scanned = true;
+            // The recording to replay, from this mission and map's folder, newest first. The folder
+            // is read again whenever the list opens.
+            std::vector<std::string> files = replay::Recordings(false);
             int selected = replay::SelectedRecording();
-            const char* preview = selected < int(files.size()) ? files[selected].c_str() : "no recordings yet";
+            const char* preview = selected < int(files.size()) ? files[selected].c_str() : "none for this map yet";
             ImGui::AlignTextToFramePadding();
             ImGui::Text("Replay ");
             ImGui::SameLine();

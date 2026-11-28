@@ -11,7 +11,12 @@ live in `CLAUDE.local.md` (not committed).
 - The loader injects a copy (`%LOCALAPPDATA%\TAShonored\bin\TAShonored-<ticks>.dll`), so rebuilding
   works while the game runs. A link error "cannot open file" on the loader exe means a loader window is still open.
 - Runtime files live in `%LOCALAPPDATA%\TAShonored\`: `TAShonored.log`, `layout.ini` (ImGui window
-  positions), `settings.ini`, `ghosts\`, `replays\` (input recordings) and `traces\`.
+  positions), `settings.ini`, `ghosts\<mission>\` (best runs in its `best\`),
+  `replays\<mission>\<map>\` (input recordings) and `traces\`. Mission folders are named
+  "<1-9> <menu name>" or "Other" (`paths::MissionFolder`); `game::CurrentMission()` picks the
+  mission: the map's own mission (table in game.cpp), and for hub maps (L_Pub_*, the Outsider's
+  dream) the game's number + 1, since an intermission belongs to the next mission like LiveSplit's
+  splits. Files from before the folders are moved once at startup (`MoveOldFiles`).
 
 ## Architecture
 
@@ -69,11 +74,12 @@ live in `CLAUDE.local.md` (not committed).
     loading screen was missed.
   - Finished attempts are kept, the last one per starting map (`g_finished`, shared_ptr). Best
     completed runs (`g_best`) are kept per starting point (same start map, start within 2 m,
-    same finish map). They're saved to `ghosts\best\` when the stats screen opens, and loaded
-    lazily per start map. F7 (`StartFresh`) forgets only attempts through this map; best runs stay.
+    same finish map). They're saved to the attempt's mission's `best\` folder when the stats
+    screen opens, and loaded lazily per mission and start map. An attempt's mission is
+    `CurrentMission()` when it starts. F7 (`StartFresh`) forgets only attempts through this map; best runs stay.
   - Ghost choice (`GhostMode`), applied at attempt start. Auto: best run from the same start,
     else the last attempt from that map, else the last one through it. Last attempt mode.
-    File mode: a `ghosts\*.ghost` through this map, pinned while it covers the start map. The
+    File mode: a ghost file of the current mission through this map, pinned while it covers the start map. The
     panel combo lists [auto, last attempt, files]; it rescans the folder when it opens.
   - Blinks are detected every frame from m_bActive + m_BlinkMode. The start is the previous
     frame's feet; the end is where mode leaves 1 (move). They're drawn as a green takeoff ring, an
@@ -83,7 +89,7 @@ live in `CLAUDE.local.md` (not committed).
     [Trail] Show / ShowBlinks.
   - Entering a map shows a split against the ghost's n-th entry into the same map.
   - The ghost is drawn per map; the ghost dot is at the same run time.
-  - Ghost files: `ghosts\*.ghost`, text v2 with `map=` lines and per-point map indices (v1 still
+  - Ghost files: `*.ghost`, text v2 with `map=` lines and per-point map indices (v1 still
     readable). Optional additions that older builds skip: `finish=`, camera columns on point lines
     (cam xyz, pitch/yaw/roll raw, fov; for future replays), `blink=` lines. Only segments within
     80 m are drawn. Export writes the run just completed (on the stats screen), else the last
@@ -123,7 +129,7 @@ live in `CLAUDE.local.md` (not committed).
   first frame after a loading screen (determinism's load-end edge). A recording or replay ends at
   the next loading screen.
   - Arming forces fixed step, lockstep and reseed-on-load. F8 and the research controls are locked.
-  - `replays\*.tasinputs` is text: per-frame event lines, `keys`/`cursor`/`fps` change lines, and
+  - `*.tasinputs` is text (header: map=, mission=, difficulty=, start=, load=, fps=, settings=): per-frame event lines, `keys`/`cursor`/`fps` change lines, and
     a `check` line per frame (pos, vel, yaw, pitch, rand hash; compared exactly). Unknown lines are
     skipped.
   - A replay parses on the hotkey thread into a `shared_ptr<const Recording>`, drops all real
@@ -177,6 +183,18 @@ live in `CLAUDE.local.md` (not committed).
   (when it's set is unverified; the trail logs its distance from the measured blink start).
   The blink logic itself is native: the .uc file only declares fields.
 - Loading screen: byte at binkw32.dll+0x312F4 (LiveSplit's load remover flag).
+- Mission and saves (measured, devlog section 12). DishonoredGameInfo ([exe+0xFDEB08] +0x24):
+  m_Difficulty +0x444 (byte), m_CurrentMissionNum +0x448 = the main menu's Missions index
+  (0 Dishonored ... 8 The Light at the End; -1 in the menu), m_CurrentChapterTag +0x44C (FName,
+  e.g. Chapter4Info_HighOverseer, Chapter4AInfo_OverseersDone in the pub after it). In the
+  intermission the number stays at the finished mission; it changes when the next mission's first
+  map loads, which also writes its start save. GEngine m_SavegameSlot +0x784 = the slot last
+  loaded or written: `Dis_Load` slots 2-10 = DisMission0-8.sav (a mission start loads 2 + N),
+  11/12 autosaves (also written at map transitions), 13 quicksave, 14+N = manual save N.
+  Mission starts skip the intermission: Dishonored loads into L_Prison_P, Campbell into
+  L_Streets1_P's boat cutscene, Boyle into L_Boyle_Ext_P's cutscene. Input.Bindings (PlayerInput
+  = PlayerController +0x464, TArray at +0x68, KeyBind 0x18 bytes: Name +0, Command FString +8)
+  holds GBA_QuickLoad = "Dis_Load 13".
 - Esc menu open: pawn → Actor.WorldInfo +0x160 → WorldInfo.Game +0x410 →
   DishonoredGameInfo.m_pGlobalUIManager +0x41C → m_pPauseMenu +0x2D8 → GFxMoviePlayer.bMovieIsOpen
   (+0xC4 & 1). Run time pauses while the menu is open unless settings.ini [Trail]

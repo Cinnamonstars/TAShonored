@@ -32,8 +32,8 @@ trails and ghosts, position save/load, and input recording with exact replays.
     readable.
   - Ghost choice in the panel. **Auto** races your best completed run from the same starting
     point, or your last attempt if you haven't completed one. You can also pick your **last
-    attempt**, or any ghost file in the ghosts folder (yours or someone else's). Best runs are
-    saved automatically to `ghosts\best\` and survive restarts.
+    attempt**, or any ghost file of this mission that passes through this map (yours or someone
+    else's). Best runs are saved automatically and survive restarts.
   - Ghosts use game time with loading screens excluded, so a ghost made in slow motion can be
     raced at full speed.
   - Ghosts can be exported and shared. For a fair comparison, both attempts must start the same
@@ -88,8 +88,7 @@ regen just 20 in total.
    - **Practice:** speed, health and mana (with how many blinks you have and when regen brings
      the next one), position save/load, the attempt and its ghost, and toggles for the trail,
      blink markers and no-blind (see through fade-to-black for blind tricks). *New attempt*, and
-     *Export last attempt* to a ghost file (`ghosts\` folder; on the stats screen, the mission you
-     just completed). Hover over *Trail* for what the colors mean.
+     *Export last attempt* to a ghost file (on the stats screen, the mission you just completed). Hover over *Trail* for what the colors mean.
    - **TAS:** input recording and replay (below).
    - **Settings:** hotkeys (click *Set*, then press the key), what the panel shows (position and
      velocity numbers, the mana graph), the no-blind darkness, the rewind length, and developer
@@ -102,7 +101,8 @@ regen just 20 in total.
 5. Input recording (game patch 1.2), in the panel's **TAS** tab:
    - **Record:** click *Record from the next load*, then load a save (a quicksave works). Recording
      starts when the level is loaded and ends with *Stop* or at the next loading screen. Files go
-     to `%LOCALAPPDATA%\TAShonored\replays\`.
+     to `%LOCALAPPDATA%\TAShonored\replays\<mission>\<map>\`. The panel only lists the recordings
+     of the mission and map you're in.
    - **Replay:** pick a recording, click *Replay from the next load*, then load the **same save**.
      While it plays, your keyboard and mouse don't reach the game, but pause, frame advance and
      slow motion work. The panel shows the frame and whether it's still in sync.
@@ -129,8 +129,11 @@ regen just 20 in total.
 To move the panel, drag it with the same mouse button. The position is remembered.
 
 TAShonored keeps its files in `%LOCALAPPDATA%\TAShonored\`: the log (`TAShonored.log`, which says
-what happened if something goes wrong), the settings, the saved panel layout, ghosts, input
-recordings, and the copy of the DLL that the loader injects. That way the original DLL is never locked and can be updated while the game runs.
+what happened if something goes wrong), the settings, the saved panel layout, ghosts
+(`ghosts\<mission>\`), input recordings (`replays\<mission>\<map>\`), and the copy of the DLL that
+the loader injects. Missions are numbered like the main menu's list (`1 Dishonored` ...
+`9 The Light at the End`). An intermission in the Hound Pits counts toward the mission after it,
+as in LiveSplit's splits. That way the original DLL is never locked and can be updated while the game runs.
 
 ## Building
 

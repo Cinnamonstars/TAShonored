@@ -32,6 +32,8 @@ DWORD WINAPI MainThread(LPVOID) {
     tas::hotkeys::LoadSettings();
     tas::trail::LoadSettings();
     tas::game::Init();
+    tas::replay::MoveOldFiles();  // files from before the mission folders
+    tas::trail::MoveOldFiles();
 
     if (MH_Initialize() != MH_OK) {
         LOG("MH_Initialize failed, unloading");

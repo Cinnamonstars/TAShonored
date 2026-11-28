@@ -623,3 +623,47 @@ it should be compiled out.
 a reload), the saved display switches and trail toggle, the no-blind slider, and a recording plus
 replay that stayed in sync with no trace file. Overlay time went from 0.77 ms to 0.18 ms per frame,
 mostly because fewer widgets are drawn.
+
+## 12. Recordings and ghosts sorted by mission
+
+Recordings only replay in the map (and from the save) they were made in, so a flat folder of
+`rec-…` files got confusing fast. They now go to `replays\<mission>\<map>\`, ghosts to
+`ghosts\<mission>\`, and the panel only offers what fits where you are.
+
+**What the game says about missions.** A logging build wrote the mission and save fields at
+every load start and end, while the owner loaded mission starts, walked through transitions and
+quickloaded:
+- `DishonoredGameInfo.m_CurrentMissionNum` is the index in the main menu's Missions list:
+  0 in the prison (Dishonored), 1 in L_Streets1_P (Campbell), 4 in L_Boyle_Ext_P (Boyle), -1 in
+  the menu.
+- In the intermission the number stays at the mission just finished. In the pub after Campbell
+  it says 1 (and the chapter tag says `Chapter4AInfo_OverseersDone`). It becomes 2 only when
+  House of Pleasure's first map loads, and that's also when the game writes House of Pleasure's
+  mission-start save.
+- `DishonoredEngine.m_SavegameSlot` is the slot last loaded *or written*. A mission start loads
+  slot 2 + N (3 for Campbell, 2 for Dishonored, 6 for Boyle), a quickload 13, the manual save
+  "Dishonored10" 24. Map transitions write the two autosave slots (11, 12) in turn.
+
+**Which mission an intermission belongs to.** The game files it under the mission before, but
+LiveSplit's splits (and the save menu) count it toward the mission after: the split for Campbell
+starts when the prison's stats screen closes. The tool follows the runners' view, so
+`game::CurrentMission()` is:
+- the map's own mission, for maps that are only in one mission (a small table in game.cpp);
+- in a hub map (the pub at any time of day, the Outsider's dream), the game's number + 1.
+
+The first build used the game's number directly and filed two pub recordings under Campbell; the
+owner's LiveSplit remark is what caught it.
+
+**Moving the old files.** At startup, recordings in the old flat folder are moved by their `map=`
+line, and ghosts by their start map. A hub map alone can't tell the mission, so those go to
+`Other`. New recordings also get `mission=` and `difficulty=` lines, and a replay warns if the
+recording is from the same map in another mission (the pub, again).
+
+**A replay from a different save.** The owner recorded from an autosave in the pub, which the
+game then overwrote, and replayed the recording from a manual save made at the same spot. The
+player stayed exactly in sync for all 13,460 frames, although the random numbers differed from
+frame 20 (a different save holds a different world). The camera pitch was 1 unit off (1/65536
+of a turn) from frame 827: probably the camera shake from section 9. The panel called that
+"DESYNC (player 0.0 units off)", which hid what differed. Now the replay keeps comparing after the
+first difference, and the panel tells the player (position, velocity: red, how far off now and at
+most) from the camera alone (yellow, in rotation units and degrees).

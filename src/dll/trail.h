@@ -47,6 +47,7 @@ struct Screens {
 };
 
 void LoadSettings();  // once at startup: [Trail] Show, ShowBlinks, PauseWithMenu
+void MoveOldFiles();  // once at startup: ghosts from before the mission folders go into them
 
 // Render thread, every frame. Run time pauses with the Esc menu unless PauseWithMenu is off
 // (real runs keep timing while paused).

@@ -68,9 +68,11 @@ void TakeOver();          // replaying -> recording from the next frame (with yo
 bool TakeOverPending();   // asked for, waiting for the next frame (e.g. while paused)
 bool TakeOverAtEnd();     // a replay that reaches its last frame takes over by itself
 void ToggleTakeOverAtEnd();  // saved
-std::string LastFile();    // the last recording's file name (the folder is %LOCALAPPDATA%\TAShonored\replays)
+std::string LastFile();    // the last recording's file name
 uint32_t RecordedFrames();  // frames so far in the current (or last) recording
-// The recordings in the replays folder, newest first. `rescan` reads the folder again.
+// The recordings of the current mission and map, newest first: the folder
+// %LOCALAPPDATA%\TAShonored\replays\<mission>\<map>. The hotkey thread reads it again when the map
+// or mission changes; `rescan` reads it now.
 std::vector<std::string> Recordings(bool rescan);
 int SelectedRecording();  // index into Recordings()
 void SelectRecording(int index);
@@ -79,8 +81,11 @@ struct ReplayStatus {
     std::string file;
     uint32_t frame = 0, frames = 0;   // where the replay is / its length
     int32_t rngDriftFrame = -1;       // first frame whose random-number hash differed (-1 = none)
-    int32_t desyncFrame = -1;         // first frame where the player's position or view differed
-    float desyncDistance = 0.0f;      // how far off the player was there
+    int32_t desyncFrame = -1;         // first frame where the player's position or velocity differed
+    float desyncDistance = 0.0f;      // how far off the player is now
+    float maxDistance = 0.0f;         // the most it has been off
+    int32_t viewFrame = -1;           // first frame where the camera's yaw or pitch differed
+    int32_t maxViewDiff = 0;          // the most it has been off, in rotation units (65536 = 360 degrees)
     std::string warning;              // e.g. a different map or save than the recording's
     bool finished = false;            // the last replay ran to its end
     int32_t takeOverFrame = -1;       // taken over: the first frame of your own input (-1 = not)
@@ -89,6 +94,7 @@ struct ReplayStatus {
 ReplayStatus Status();
 
 void Tick();  // hotkey thread, every few ms: reads the file for a replay that was asked for
+void MoveOldFiles();  // once at startup: recordings from before the mission folders go into them
 
 // From determinism.cpp's frame hook (game thread):
 void OnLoadStart();

@@ -111,6 +111,33 @@ int32_t FindName(const std::string& text);  // the reverse: the FName index for 
 // GEngine.GameViewport (the GameViewportClient object); 0 if not there (yet).
 uintptr_t GameViewportClient();
 
+// Which mission the game thinks it's in, and the save it last loaded (to be verified in-game:
+// devlog section 12). DishonoredGameInfo and DishonoredEngine fields.
+struct MissionInfo {
+    bool valid = false;
+    int32_t number = -1;        // DishonoredGameInfo.m_CurrentMissionNum (-1 = none)
+    std::string chapter;        // DishonoredGameInfo.m_CurrentChapterTag
+    uint8_t difficulty = 0;     // DishonoredGameInfo.m_Difficulty: 0 Easy, 1 Normal, 2 Hard, 3 Very Hard
+    int32_t saveSlot = -1;      // DishonoredEngine.m_SavegameSlot (Dis_Load's slot number?)
+    int32_t pendingMissionStartSlot = -1;  // DishonoredEngine.m_PendingMissionStartSaveSlot
+    int32_t presenceChapter = -1;          // DishonoredEngine.m_nCurrentRichPresenceChapter
+};
+MissionInfo ReadMission();
+// The mission's name as the main menu's Missions list shows it ("High Overseer Campbell" for 1);
+// nullptr for anything outside 0..8.
+const char* MissionName(int32_t number);
+// The mission a map belongs to, for maps that are only in one mission; -1 for the hub maps
+// (L_Pub_*, the Outsider's dream), which several missions pass through, and unknown maps.
+int32_t MissionOfMap(const std::string& map);
+// The mission to file recordings and ghosts under right now. A map that belongs to one mission
+// decides it. In a hub map (an intermission) the game still reports the mission just finished
+// (measured: the pub after Campbell says 1 until House of Pleasure's first map loads), but the
+// intermission belongs to the next mission, like LiveSplit's splits: so that's reported + 1.
+int32_t CurrentMission();
+// The console command bound to an input name (e.g. "GBA_QuickLoad" -> "Dis_Load 13"), looked up in
+// PlayerInput.Bindings, then BaseBindings. Empty if not found. For checking offsets (devlog 12).
+std::string BindingCommand(const char* name);
+
 bool CaptureState(SavedState& out);
 // Writes the saved state back into the game. Returns false (and explains why) on failure.
 bool RestoreState(const SavedState& state, std::string& error);
