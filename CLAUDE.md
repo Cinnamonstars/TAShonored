@@ -20,9 +20,12 @@ live in `CLAUDE.local.md` (not committed).
   (ImGui teardown on the render thread, then disable hooks, wait idle, FreeLibraryAndExitThread).
 - `src/dll/render_hook.cpp`: hooks IDirect3DDevice9::Present (vtable 17) and Reset (16) using
   the dummy-device vtable trick + MinHook.
-- `src/dll/overlay.cpp`: Dear ImGui overlay, non-interactive (NoInputs) except in layout mode
-  (Ctrl+Insert). There, the cursor comes from GetCursorPos scaled to the back buffer, and the middle
-  mouse button acts as ImGui's left button. The player is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call sees the
+- `src/dll/overlay.cpp`: Dear ImGui overlay, non-interactive (NoInputs) except in interact mode
+  (Ctrl+Insert, the `MovePanel` action) and while the game's Esc menu is open. Then the cursor
+  comes from GetCursorPos scaled to the back buffer, and the click button ([Panel] ClickButton,
+  default Right; the owner's middle button is a jump macro) acts as ImGui's left button. The game
+  still sees that click, so Left would also click the Esc menu item under the panel. Trail, blink-marker and no-blind toggles, New attempt, Export, and the ghost list
+  are panel widgets. The player is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call sees the
   scaled clock.
 - `src/dll/time_control.cpp`: hooks QPC/timeGetTime/GetTickCount and returns a rebased virtual
   clock (speed presets 100…2%). Pause = speed 0, applied after the next Present. Step = speed 1
@@ -30,8 +33,55 @@ live in `CLAUDE.local.md` (not committed).
 - `src/dll/hotkeys.cpp`: all hotkeys, polled every 5 ms on the DLL's main thread (works while
   paused) and only while the game window is focused. They are configurable in
   `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; modifiers must match
-  exactly). Defaults: Insert panel, Ctrl+Insert move, PgUp/PgDn speed, Home 100%, End pause,
-  Delete step (hold = repeat), Ctrl+End unload. The overlay shows the labels from the settings file.
+  exactly; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
+  speed, Home 100%, End pause, Delete step (hold = repeat), F7/F8 save/load position, Ctrl+End
+  unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice) and
+  RestartAttempt have no key by default (they're panel buttons), but can be bound. The overlay
+  shows the labels from the settings file.
+- `src/dll/settings.cpp`: settings.ini access. Missing keys are written with their defaults.
+- `src/dll/world_draw.cpp`: projection from the camera POV (FRotationMatrix axes, horizontal FOV),
+  near-plane clipping, ground circles.
+- `src/dll/trail.cpp`: render-thread-only. An attempt is a whole mission run (60 Hz, up to
+  30 min). Each point is tagged with its map, and runs are stretches in one map. Run time is game
+  time and stops during loading screens.
+  - Measured in-game: a map transition keeps the same pawn, while loading a save creates a new
+    one. So a pawn change is a "load", decided by `LoadIsReset`. A save read that was written
+    during this attempt at most 8 s earlier means the attempt continues (a trick); anything else
+    means a new attempt. With no save read seen, fall back to the position being back at the
+    attempt start.
+  - Mission end: the stats screen opening (LiveSplit's split moment) freezes run time and sets
+    `finishTime`. The attempt is closed when the next load starts, or on a pawn change if the
+    loading screen was missed.
+  - Finished attempts are kept, the last one per starting map (`g_finished`, shared_ptr). Best
+    completed runs (`g_best`) are kept per starting point (same start map, start within 2 m,
+    same finish map). They're saved to `ghosts\best\` when the stats screen opens, and loaded
+    lazily per start map. F7 (`StartFresh`) forgets only attempts through this map; best runs stay.
+  - Ghost choice (`GhostMode`), applied at attempt start. Auto: best run from the same start,
+    else the last attempt from that map, else the last one through it. Last attempt mode.
+    File mode: a `ghosts\*.ghost` through this map, pinned while it covers the start map. The
+    panel combo lists [auto, last attempt, files]; it rescans the folder when it opens.
+  - Blinks are detected every frame from m_bActive + m_BlinkMode. The start is the previous
+    frame's feet; the end is where mode leaves 1 (move). They're drawn as a green takeoff ring, an
+    orange landing ring and an arrow in the landing color (`world::Arrow`, the head faces the
+    camera). The ghost's are the same colors, fainter. The ghost's trail fades from pale to pink
+    by its run time. Trail (lines + ghost dot) and blink markers are separate toggles. [Trail]
+    ShowBlinks sets the starting state of the blink toggle.
+  - Entering a map shows a split against the ghost's n-th entry into the same map.
+  - The ghost is drawn per map; the ghost dot is at the same run time.
+  - Ghost files: `ghosts\*.ghost`, text v2 with `map=` lines and per-point map indices (v1 still
+    readable). Optional additions that older builds skip: `finish=`, camera columns on point lines
+    (cam xyz, pitch/yaw/roll raw, fov; for future replays), `blink=` lines. Only segments within
+    80 m are drawn. Export writes the run just completed (on the stats screen), else the last
+    finished attempt, else the current one.
+  - The hotkey thread only sets atomic request flags.
+- `src/dll/savefiles.cpp`: CreateFileW/A hooks that note `Dis*.sav` reads and writes. Saves live in
+  Steam Cloud's folder (`userdata\<id>\205100\remote\`) and are accessed in-process; whether
+  reads show up is still unverified.
+- Clock hooks use a seqlock: readers never write shared memory. Until the first speed change
+  they pass straight through to the real functions.
+- `src/dll/practice.cpp`: position save/load via game::CaptureState/RestoreState (same map only).
+- `src/dll/noblind.cpp`: naked-asm MinHook detour at 0x6C5C0A that caps the fade overlay alpha
+  [ebp-58h]. It runs after the game's own fade logic, unlike the CE table (see devlog section 5).
 - `src/dll/game.cpp`: version detection by SizeOfImage; per-version offsets; SEH-guarded reads.
 - `tools/UpkDump` (C#): unpacks LZO-compressed UE3 packages and decompiles UnrealScript (UELib).
 - `tools/probe` (Python): external read-only probes. They find GNames/GObjects, work out the object
@@ -50,6 +100,29 @@ live in `CLAUDE.local.md` (not committed).
   Health +0x344, m_Mana +0xA58, m_ManaMax +0xA5C, m_fManaRegenCountDown +0xFC4,
   m_ManaRegenAmount +0xFC8, m_bManaRegenIsInProgress +0x8A0 mask 0x100, m_pBlinkPower +0xAA0
   (Blink: m_bActive +0xA0 mask 1, m_fCooldownTimer +0x138, m_nBlinkStepsTaken +0x12C).
+- Camera: Pawn.Controller +0x26C, PlayerController.PlayerCamera +0x384, CameraCache.POV
+  Location +0x330, Rotation +0x33C, FOV +0x348 (static [exe+0xFCC984] = PlayerController).
+  Actor.Rotation +0xD0, Physics +0x104 (1 walking, 2 falling). CylinderComponent +0x3E0 →
+  CollisionHeight +0x1C4. Map name: GWorld [exe+0xFB7838] → +0x2C0 → +0x314 → [0] → +0x38 = FName index.
+  Globals: [exe+0xFB51CC] = GEngine (DishonoredEngine).
+- Blink: m_fBlinkDistanceMax +0x90, m_BlinkMode +0xC9 (0 warmup, 1 move, 2 cooldown),
+  m_TargetPoint +0x60 (destination), m_TargetingDisplayGroundPoint +0xD0 (ground below it).
+  Aiming = m_bActive && mode 0, measured in-game. The indicator component's bAttached stays 0,
+  so don't use it. Mode 3 = cooldown after a cancelled aim. m_OriginalActorLocation +0xB0
+  (when it's set is unverified; the trail logs its distance from the measured blink start).
+  The blink logic itself is native: the .uc file only declares fields.
+- Loading screen: byte at binkw32.dll+0x312F4 (LiveSplit's load remover flag).
+- Esc menu open: pawn → Actor.WorldInfo +0x160 → WorldInfo.Game +0x410 →
+  DishonoredGameInfo.m_pGlobalUIManager +0x41C → m_pPauseMenu +0x2D8 → GFxMoviePlayer.bMovieIsOpen
+  (+0xC4 & 1). Run time pauses while the menu is open unless settings.ini [Trail]
+  PauseWithMenu=0.
+- Mission stats screen: LiveSplit's chain [exe+0xFDEB08] +0x24 (DishonoredGameInfo) +0x41C
+  +0x2E0 (m_pMissionStats) → +0xC4 & 1. LiveSplit splits for Mission End the moment the bit gets
+  set. It doesn't wait for the load. (1.3+ use +0x2F4 instead of +0x2E0.)
+- The log is opened with _SH_DENYNO, so it can be read while the game runs.
+- Fade (0x6C5B9A): alpha = clamp(Camera.FadeAmount). At 100% it also sets World+0x184 = 1 if
+  Camera+0x3F4 > Engine+0x474 and World+0x180 > Engine+0x478. That flag's meaning is unknown and
+  is a research lead for fade-based tricks.
 - Mana regen (measured, matches tweak data): each cast sets countdown = 3 s and queues 20 regen.
   At 0 the game adds +1 every 0.1 s until the queue is empty, so the last cast decides. Blink costs 20.
 

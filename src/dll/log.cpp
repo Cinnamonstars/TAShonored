@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <share.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
@@ -17,7 +19,8 @@ std::mutex g_mutex;
 void Init() {
     std::wstring path = paths::DataFile(L"TAShonored.log");
     std::lock_guard lock(g_mutex);
-    _wfopen_s(&g_file, path.c_str(), L"w");  // fresh log on every load
+    // Fresh log on every load. _SH_DENYNO lets other programs read it while the game runs.
+    g_file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 }
 
 void Write(const char* fmt, ...) {

@@ -13,12 +13,19 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
+#include <string>
 
 #include "game.h"
 #include "hotkeys.h"
 #include "log.h"
+#include "noblind.h"
 #include "paths.h"
+#include "practice.h"
+#include "settings.h"
 #include "time_control.h"
+#include "trail.h"
+#include "world_draw.h"
 
 namespace tas::overlay {
 namespace {
@@ -43,7 +50,39 @@ LARGE_INTEGER g_lastFrameGame{};
 double g_lastFrameReal = 0.0;
 double g_gameFrameMs = 0.0;
 double g_realFrameMs = 0.0;
+double g_overlayMs = 0.0;  // time our overlay takes per frame
 float g_imguiDeltaTime = 1.0f / 60.0f;
+
+// The mouse button that clicks the panel (settings.ini [Panel] ClickButton). ImGui sees it as
+// its left button. The game sees the click too, which is why the default isn't the left
+// button: in the Esc menu that would also click whatever game menu item is under the panel.
+struct ClickButton {
+    const wchar_t* name;  // as written in settings.ini
+    int vk;               // Windows virtual key code
+    const char* hint;     // shown in the panel
+};
+constexpr ClickButton kClickButtons[] = {
+    {L"Right", VK_RBUTTON, "right-click"},  {L"Left", VK_LBUTTON, "left-click"},
+    {L"Middle", VK_MBUTTON, "middle-click"}, {L"Mouse4", VK_XBUTTON1, "click Mouse4"},
+    {L"Mouse5", VK_XBUTTON2, "click Mouse5"},
+};
+ClickButton g_click = kClickButtons[0];
+
+void LoadClickButton() {
+    std::wstring name = settings::GetString(L"Panel", L"ClickButton", kClickButtons[0].name);
+    for (const ClickButton& b : kClickButtons) {
+        if (_wcsicmp(name.c_str(), b.name) == 0) {
+            g_click = b;
+            return;
+        }
+    }
+    LOG("settings.ini: unknown [Panel] ClickButton '%ls', using Right", name.c_str());
+}
+
+// Short messages ("Position saved") shown for a moment; set from any thread.
+std::mutex g_toastLock;
+std::string g_toastText;
+double g_toastUntil = 0.0;  // real seconds
 
 bool Init(IDirect3DDevice9* device) {
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -75,6 +114,7 @@ bool Init(IDirect3DDevice9* device) {
     }
     g_device = device;
     g_window = window;
+    LoadClickButton();
     QueryPerformanceFrequency(&g_qpcFrequency);
     QueryPerformanceCounter(&g_lastFrameGame);
     g_lastFrameReal = timectl::RealSeconds();
@@ -251,13 +291,157 @@ void DrawManaSection(const game::PlayerSnapshot& p) {
     }
     if (!p.hasBlink) {
         ImGui::TextDisabled("Blink  not unlocked");
-    } else if (p.blinkActive) {
-        ImGui::Text("Blink  active %.2f s", p.blinkTimer);
     } else {
-        ImGui::TextDisabled("Blink  idle");
+        if (p.blinkActive) {
+            ImGui::Text("Blink  active %.2f s   (range %.0f)", p.blinkTimer, p.blinkRange);
+        } else {
+            ImGui::TextDisabled("Blink  idle   (range %.0f)", p.blinkRange);
+        }
+        if (p.blinkAiming) {
+            float dx = p.blinkTarget.x - p.position.x, dy = p.blinkTarget.y - p.position.y;
+            ImGui::Text("Aim    %.0f away horizontally, height %+.0f", std::sqrt(dx * dx + dy * dy),
+                        p.blinkTarget.z - p.position.z);
+        }
     }
     DrawManaGraph(p.manaMax > 0 ? float(p.manaMax) : 100.0f, width);
     ImGui::TextDisabled("mana over the last 12 s (faint = regen target)");
+}
+
+// Things drawn into the 3D world: trail, ghost, blink target.
+void DrawWorld(const game::PlayerSnapshot& p, const std::string& level) {
+    if (!p.valid) return;
+    world::Camera cam = world::MakeCamera(p.view, ImGui::GetIO().DisplaySize);
+    ImDrawList* draw = ImGui::GetBackgroundDrawList();  // behind our panel
+    trail::Draw(draw, cam, p.view.location, level);
+
+    if (p.blinkAiming) {
+        // A ring on the ground below the destination, a line up to the destination,
+        // and the horizontal distance / height difference next to it.
+        const ImU32 color = IM_COL32(120, 230, 255, 220);
+        world::GroundCircle(draw, cam, p.blinkGround, 40.0f, color, 2.0f);
+        world::Line(draw, cam, p.blinkGround, p.blinkTarget, color, 1.5f);
+        ImVec2 screen;
+        if (world::Project(cam, p.blinkTarget, screen)) {
+            float dx = p.blinkTarget.x - p.position.x, dy = p.blinkTarget.y - p.position.y;
+            char label[48];
+            snprintf(label, sizeof(label), "%.0f  %+.0f", std::sqrt(dx * dx + dy * dy),
+                     p.blinkTarget.z - p.position.z);
+            draw->AddCircleFilled(screen, 4.0f, color);
+            draw->AddText(ImVec2(screen.x + 10.0f, screen.y - 6.0f), color, label);
+        }
+    }
+}
+
+void DrawToast() {
+    std::string text;
+    {
+        std::lock_guard lock(g_toastLock);
+        if (timectl::RealSeconds() > g_toastUntil) return;
+        text = g_toastText;
+    }
+    ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    ImVec2 display = ImGui::GetIO().DisplaySize;
+    ImVec2 pos((display.x - size.x) * 0.5f, display.y * 0.72f);
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(ImVec2(pos.x - 8.0f, pos.y - 5.0f), ImVec2(pos.x + size.x + 8.0f, pos.y + size.y + 5.0f),
+                        IM_COL32(0, 0, 0, 170), 4.0f);
+    draw->AddText(pos, IM_COL32(255, 255, 255, 255), text.c_str());
+}
+
+// " [F4]" for an action that has a key, "" for one that doesn't.
+std::string KeyHint(hotkeys::Action action) {
+    const char* key = hotkeys::Label(action);
+    return *key ? std::string(" [") + key + "]" : std::string();
+}
+
+// `interactive`: the panel takes the mouse this frame, so its buttons can be clicked.
+void DrawPracticeSection(bool interactive) {
+    using hotkeys::Action;
+    using hotkeys::Label;
+    ImGui::SeparatorText("Practice");
+    std::string saved = practice::SavedLevel();
+    if (practice::HasSaved()) {
+        ImGui::Text("Position [%s] save [%s] load   saved in %s", Label(Action::SavePosition),
+                    Label(Action::LoadPosition), saved.c_str());
+    } else {
+        ImGui::Text("Position [%s] save [%s] load   nothing saved", Label(Action::SavePosition),
+                    Label(Action::LoadPosition));
+    }
+    trail::AttemptInfo attempt = trail::Attempt();
+    ImGui::Text("Attempt  %.1f s, %d blink%s%s", attempt.seconds, attempt.blinks, attempt.blinks == 1 ? "" : "s",
+                game::IsPauseMenuOpen() ? "  (paused: game menu open)" : "");
+    if (attempt.complete) {
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "         mission complete (attempt ends at the next load)");
+    }
+    if (std::string split = trail::LastSplit(); !split.empty()) ImGui::Text("Split    %s", split.c_str());
+
+    // The ghost you're racing; the list picks another (best run, last attempt, ghost files).
+    trail::GhostInfo ghost = trail::Ghost();
+    char preview[200];
+    if (ghost.present) {
+        snprintf(preview, sizeof(preview), "%s (%.1f s%s)", ghost.label.c_str(), ghost.seconds,
+                 ghost.complete ? ", complete" : "");
+    } else {
+        snprintf(preview, sizeof(preview), "none yet for this map");
+    }
+    ImGui::AlignTextToFramePadding();  // line the label up with the list box next to it
+    ImGui::Text("Ghost   ");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24.0f);
+    if (ImGui::BeginCombo("##ghost", preview)) {
+        if (!interactive) ImGui::CloseCurrentPopup();  // e.g. the Esc menu closed while it was open
+        // Inside BeginCombo the "window" is the drop-down: it appears on the frame it opens,
+        // which is when the ghosts folder is scanned again.
+        std::vector<std::string> choices = trail::GhostChoices(ImGui::IsWindowAppearing());
+        int selected = trail::SelectedGhostChoice();
+        for (int i = 0; i < int(choices.size()); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::Selectable(choices[i].c_str(), i == selected)) trail::SelectGhostChoice(i);
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (ghost.present && ghost.finished) {
+        ImGui::TextDisabled("%s", ghost.complete ? "         ghost has completed the mission"
+                                                 : "         ghost has finished its run");
+    } else if (ghost.present && !ghost.mapNow.empty() && ghost.mapNow != game::LevelName()) {
+        ImGui::TextDisabled("         ghost is in %s now", ghost.mapNow.c_str());
+    }
+
+    // Toggles and actions. Checkbox flips the bool it's given and returns true when clicked;
+    // we then flip the real setting.
+    bool trailShown = trail::Visible();
+    if (ImGui::Checkbox(("Trail" + KeyHint(Action::ToggleTrail) + "##trail").c_str(), &trailShown)) trail::Toggle();
+    ImGui::SameLine();
+    bool blinks = trail::BlinksVisible();
+    if (ImGui::Checkbox("Blink markers", &blinks)) trail::ToggleBlinks();
+    ImGui::SameLine();
+    if (noblind::Available()) {
+        bool noBlind = noblind::Enabled();
+        if (ImGui::Checkbox(("No-blind" + KeyHint(Action::ToggleNoBlind) + "##noblind").c_str(), &noBlind)) {
+            noblind::Toggle();
+        }
+    } else {
+        ImGui::TextDisabled("No-blind unavailable (see log)");
+    }
+    if (ImGui::Button(("New attempt" + KeyHint(Action::RestartAttempt) + "##new").c_str())) {
+        trail::NewAttempt();
+        Toast("New attempt");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(("Export last attempt" + KeyHint(Action::ExportGhost) + "##export").c_str())) {
+        trail::ExportGhost();
+    }
+    if (noblind::Enabled()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "No-blind ON: fades get at most %.0f%% dark",
+                           noblind::MaxDarkness() * 100.0f);
+    }
+    trail::DrawLegend();
+    if (interactive) {
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Buttons: %s", g_click.hint);
+    } else {
+        ImGui::TextDisabled("Buttons: open the Esc menu (or [%s]), then %s", Label(Action::MovePanel), g_click.hint);
+    }
 }
 
 // Always visible, even with the panel hidden, so footage recorded with the tool
@@ -274,17 +458,19 @@ void DrawWatermark() {
     draw->AddText(pos, IM_COL32(255, 196, 64, 255), text);
 }
 
-// In layout mode we give ImGui the mouse: the cursor position, and the *middle* button
-// acting as ImGui's left button. Middle-click so dragging the panel never clicks a menu
-// button (or attacks) in the game underneath. Outside layout mode ImGui gets no mouse.
-void FeedMouse(const D3DSURFACE_DESC& backBuffer) {
+// While the panel is interactive (interact mode, or the game's Esc menu is open) we give
+// ImGui the mouse: the cursor position, and the click button (right by default) acting as
+// ImGui's left button. Otherwise ImGui gets no mouse.
+void FeedMouse(const D3DSURFACE_DESC& backBuffer, bool interactive) {
     ImGuiIO& io = ImGui::GetIO();
-    bool layout = g_layoutMode;
-    io.MouseDrawCursor = layout;  // the game hides the Windows cursor, so ImGui draws its own
+    // ImGui draws its own cursor, since the game hides the Windows one: always in interact mode,
+    // and in the Esc menu (which has the game's cursor) only over our panel. WantCaptureMouse
+    // is from the last frame: "the mouse is over an ImGui window".
+    io.MouseDrawCursor = g_layoutMode || (interactive && io.WantCaptureMouse);
     POINT cursor{};
     RECT client{};
     HWND window = g_window;
-    if (!layout || !GetCursorPos(&cursor) || !ScreenToClient(window, &cursor) || !GetClientRect(window, &client) ||
+    if (!interactive || !GetCursorPos(&cursor) || !ScreenToClient(window, &cursor) || !GetClientRect(window, &client) ||
         client.right <= 0 || client.bottom <= 0) {
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);  // "no mouse"
         io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
@@ -294,26 +480,29 @@ void FeedMouse(const D3DSURFACE_DESC& backBuffer) {
     float x = float(cursor.x) * float(backBuffer.Width) / float(client.right);
     float y = float(cursor.y) * float(backBuffer.Height) / float(client.bottom);
     io.AddMousePosEvent(x, y);
-    io.AddMouseButtonEvent(ImGuiMouseButton_Left, (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, (GetAsyncKeyState(g_click.vk) & 0x8000) != 0);
 }
 
-void DrawPanel(const game::PlayerSnapshot& p) {
+void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
     bool layout = g_layoutMode;
     ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
                              ImGuiWindowFlags_NoNav;
-    if (!layout) flags |= ImGuiWindowFlags_NoInputs;
+    if (!interactive) flags |= ImGuiWindowFlags_NoInputs;
     ImGui::SetNextWindowPos(ImVec2(16.0f, 160.0f), ImGuiCond_FirstUseEver);  // later: saved position
     ImGui::SetNextWindowBgAlpha(0.65f);
     if (ImGui::Begin("TAShonored", nullptr, flags)) {
         if (layout) {
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "MOVE MODE: drag with the MIDDLE mouse button");
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "INTERACT MODE: %s the buttons, drag the panel",
+                               g_click.hint);
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "(easiest in the game's Esc menu)  [%s] done",
                                hotkeys::Label(hotkeys::Action::MovePanel));
             ImGui::Separator();
         }
         double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
         double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
-        ImGui::Text("Game %s   %.0f fps game / %.0f fps real", game::VersionName(), gameFps, realFps);
+        ImGui::Text("Game %s   %.0f fps game / %.0f fps real   (overlay %.2f ms)", game::VersionName(), gameFps,
+                    realFps, g_overlayMs);
+        if (std::string level = game::LevelName(); !level.empty()) ImGui::Text("Map    %s", level.c_str());
         if (timectl::IsPaused()) {
             ImGui::Text("Time   PAUSED (speed %.0f%% on resume)", timectl::Speed() * 100.0);
         } else {
@@ -341,8 +530,8 @@ void DrawPanel(const game::PlayerSnapshot& p) {
 
                 ImGui::SeparatorText("Mana");
                 DrawManaSection(p);
-                ImGui::TextDisabled("pawn 0x%08X", static_cast<unsigned>(p.pawn));
             }
+            DrawPracticeSection(interactive);
         }
         ImGui::Separator();
         using hotkeys::Action;
@@ -350,7 +539,7 @@ void DrawPanel(const game::PlayerSnapshot& p) {
         ImGui::TextDisabled("[%s/%s] speed  [%s] 100%%  [%s] pause  [%s] step", Label(Action::Faster),
                             Label(Action::Slower), Label(Action::ResetSpeed), Label(Action::Pause),
                             Label(Action::Step));
-        ImGui::TextDisabled("[%s] hide  [%s] move  [%s] unload", Label(Action::TogglePanel),
+        ImGui::TextDisabled("[%s] hide  [%s] interact  [%s] unload", Label(Action::TogglePanel),
                             Label(Action::MovePanel), Label(Action::Unload));
     }
     ImGui::End();
@@ -368,17 +557,27 @@ void RenderFrame(IDirect3DDevice9* device) {
     // and scale text up on screens taller than 1080p.
     ImGui::GetIO().DisplaySize = ImVec2(float(desc.Width), float(desc.Height));
     ImGui::GetIO().DeltaTime = g_imguiDeltaTime;
-    FeedMouse(desc);
+    // The panel takes the mouse in interact mode, and by itself while the Esc menu is open
+    // (the game is paused and the cursor is free then).
+    bool pauseMenu = game::IsPauseMenuOpen();
+    bool interactive = g_panelVisible && (g_layoutMode || pauseMenu);
+    FeedMouse(desc, interactive);
     ImGui::GetStyle().FontScaleMain = std::max(1.0f, float(desc.Height) / 1080.0f);
     // Read the player once per frame; the history keeps recording while the panel is hidden.
     game::PlayerSnapshot player;
     if (game::GetVersion() != game::Version::Unknown) player = game::ReadPlayer();
     RecordHistory(player);
+    std::string level = game::LevelName();
+    trail::Update(player, level,
+                  {.loading = game::IsLoading(), .pauseMenu = pauseMenu, .missionStats = game::IsMissionStatsOpen()},
+                  NowSeconds());
 
     ImGui::NewFrame();
+    DrawWorld(player, level);
     DrawWatermark();
     DrawTimeBanner();
-    if (g_panelVisible) DrawPanel(player);
+    DrawToast();
+    if (g_panelVisible) DrawPanel(player, interactive);
     ImGui::EndFrame();
     ImGui::Render();
 
@@ -426,8 +625,11 @@ void OnPresent(IDirect3DDevice9* device) {
         g_device = device;
     }
 
+    double start = timectl::RealSeconds();
     UpdateFrameTime();
     RenderFrame(device);
+    // How long our overlay took this frame (CPU side), shown in the panel.
+    g_overlayMs = Smooth(g_overlayMs, (timectl::RealSeconds() - start) * 1000.0);
 }
 
 void OnBeforeReset() {
@@ -453,6 +655,12 @@ void RequestUnload() {
 }
 
 bool UnloadRequested() { return g_unloadRequested; }
+
+void Toast(const char* text) {
+    std::lock_guard lock(g_toastLock);
+    g_toastText = text;
+    g_toastUntil = timectl::RealSeconds() + 2.0;
+}
 
 bool ShutdownOnRenderThread(int timeoutMs) {
     g_shutdownRequested = true;

@@ -13,8 +13,9 @@ void OnAfterReset(bool succeeded);
 
 HWND GameWindow();                 // null until the overlay has initialized
 void TogglePanel();
-void ToggleLayoutMode();           // drag the panel with the middle mouse button; position is saved
+void ToggleLayoutMode();           // interact mode: click the panel's buttons, drag it; position is saved
 void RequestUnload();
 bool UnloadRequested();
+void Toast(const char* text);      // short message in the middle of the screen for 2 s (any thread)
 bool ShutdownOnRenderThread(int timeoutMs);  // ask the render thread to tear down ImGui; wait for it
 }  // namespace tas::overlay

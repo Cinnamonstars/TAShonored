@@ -5,8 +5,11 @@
 #include "game.h"
 #include "hotkeys.h"
 #include "log.h"
+#include "noblind.h"
 #include "overlay.h"
 #include "render_hook.h"
+#include "savefiles.h"
+#include "settings.h"
 #include "time_control.h"
 
 // ENTRY POINT
@@ -21,6 +24,7 @@ HMODULE g_self = nullptr;
 DWORD WINAPI MainThread(LPVOID) {
     tas::log::Init();
     LOG("TAShonored %s loaded", TASHONORED_VERSION);
+    tas::settings::Init();
     tas::hotkeys::LoadSettings();
     tas::game::Init();
 
@@ -37,6 +41,8 @@ DWORD WINAPI MainThread(LPVOID) {
     }
 
     tas::timectl::Install();  // optional: the overlay still works if this fails
+    tas::noblind::Install();  // optional, 1.2 only
+    tas::savefiles::Install();  // optional: lets the trail tell resets from save/load tricks
 
     // This thread handles hotkeys from here on. It's independent of the game's
     // frames, so hotkeys keep working while the game is paused.

@@ -15,6 +15,33 @@ path trails, position save/load and input recording.
   and finishes, when the next blink's worth is back, blink state, and a 12-second mana graph.
 - **Milestone 3 (done):** time control. Slow motion that keeps frame timing identical (the game
   still sees 250 fps), plus pause and frame advance. Movable panel, configurable hotkeys.
+- **Milestone 4 (in testing):** practice features.
+  - Path trail colored by speed, plus a ghost of your previous attempt with a dot showing where
+    you were at the same moment.
+  - An attempt is a whole mission run, across map transitions. In each map you see every part of
+    the ghost that passed through it, and entering a map shows a split against the ghost.
+  - Loading a save made during the attempt (quicksave/quickload tricks, autosave loads) continues
+    the run. Loading an older save, or loading more than 8 s after saving, starts a new attempt.
+    Shift+F4 starts one manually.
+  - Mission end: when the mission stats screen opens, the attempt's time stops (where
+    LiveSplit splits) and shows your mission time against the ghost's. The attempt ends when the
+    next mission loads, and the next mission gets a new one.
+  - Blinks are marked on the trail: a green ring where each blink started, a bigger orange one
+    where it put you, and an arrow between them. The ghost's blinks are marked too, fainter. The
+    ghost's trail fades from pale (early) to pink (late), so routes that cross themselves stay
+    readable.
+  - Ghost choice in the panel. **Auto** races your best completed run from the same starting
+    point, or your last attempt if you haven't completed one. You can also pick your **last
+    attempt**, or any ghost file in the ghosts folder (yours or someone else's). Best runs are
+    saved automatically to `ghosts\best\` and survive restarts.
+  - Ghosts use game time with loading screens excluded, so a ghost made in slow motion can be
+    raced at full speed.
+  - Ghosts can be exported and shared. For a fair comparison, both attempts must start the same
+    way: from the same save, quickloaded. Ghost files also store the camera (position, angle,
+    FOV) for future replays.
+  - Instant position save/load.
+  - No-blind toggle.
+  - Blink aim distance and height.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
 +1 every 0.1 s until those 20 are back. Only the last cast counts, so quick chains of blinks
@@ -30,18 +57,28 @@ regen just 20 in total.
    | Key | Action |
    |---|---|
    | Insert | show/hide the panel |
-   | Ctrl+Insert | move the panel (drag with the middle mouse button) |
+   | Ctrl+Insert | interact mode: use the panel's buttons and drag it (right mouse button by default) |
    | Page Up / Page Down | faster / slower (100%, 50%, 25%, 10%, 5%, 2%) |
    | Home | back to 100% |
    | End | pause / resume |
    | Delete | while paused: advance one frame (hold to repeat) |
+   | F7 / F8 | save / load position (position, velocity, view, health, mana and regen state) |
    | Ctrl+End | unload TAShonored |
 
    All keys can be changed in `%LOCALAPPDATA%\TAShonored\settings.ini` (created on first load;
    changes apply the next time TAShonored is loaded).
 
-To move the panel: **Ctrl+Insert**, then drag it with the **middle mouse button** (easiest in the
-game's Esc menu). Press Ctrl+Insert again when done. The position is remembered.
+4. Panel buttons: trail on/off, blink markers on/off, no-blind (see through fade-to-black for
+   blind tricks), new attempt, export your last attempt to a file (`ghosts\` folder; on the stats
+   screen, the mission you just completed), and the ghost list. The panel is clickable while the
+   game's Esc menu is open, or in interact mode (Ctrl+Insert). Click with the **right mouse
+   button**. You can change it with `ClickButton` under `[Panel]` in settings.ini (Left, Right,
+   Middle, Mouse4, Mouse5). The game sees the click too, so with Left, the Esc menu item under
+   the panel gets clicked as well. The trail and the blink markers have separate toggles, so you
+   can show only the blinks. These actions can also get keys in settings.ini (`ToggleTrail`,
+   `ToggleNoBlind`, `ExportGhost`, `ImportGhost` = next ghost, `RestartAttempt`).
+
+To move the panel, drag it with the same mouse button. The position is remembered.
 
 TAShonored keeps its files in `%LOCALAPPDATA%\TAShonored\`: the log (`TAShonored.log`, which says
 what happened if something goes wrong), the saved panel layout, and the copy of the DLL that the

@@ -6,9 +6,12 @@
 #include <string>
 
 #include "log.h"
+#include "noblind.h"
 #include "overlay.h"
-#include "paths.h"
+#include "practice.h"
+#include "settings.h"
 #include "time_control.h"
+#include "trail.h"
 
 namespace tas::hotkeys {
 namespace {
@@ -47,20 +50,18 @@ struct KeyState {
 };
 
 struct ActionInfo {
-    const wchar_t* name;        // key in settings.ini
+    const wchar_t* name;  // key in settings.ini
     const wchar_t* defaultKey;
-    const char* description;    // comment in settings.ini
 };
 
+// Same order as the Action enum. An empty default = no key: those actions are buttons in the
+// panel, and can still be given a key in settings.ini.
 constexpr ActionInfo kActions[] = {
-    {L"TogglePanel", L"Insert", "show/hide the panel"},
-    {L"MovePanel", L"Ctrl+Insert", "move the panel (drag with the middle mouse button)"},
-    {L"Faster", L"PageUp", "faster (up to 100%)"},
-    {L"Slower", L"PageDown", "slower (50, 25, 10, 5, 2%)"},
-    {L"ResetSpeed", L"Home", "back to 100% speed"},
-    {L"Pause", L"End", "pause / resume"},
-    {L"Step", L"Delete", "while paused: one frame (hold to repeat)"},
-    {L"Unload", L"Ctrl+End", "unload TAShonored"},
+    {L"TogglePanel", L"Insert"},     {L"MovePanel", L"Ctrl+Insert"},  {L"Faster", L"PageUp"},
+    {L"Slower", L"PageDown"},        {L"ResetSpeed", L"Home"},        {L"Pause", L"End"},
+    {L"Step", L"Delete"},            {L"SavePosition", L"F7"},        {L"LoadPosition", L"F8"},
+    {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
+    {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"Unload", L"Ctrl+End"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
 
@@ -104,9 +105,14 @@ int VirtualKeyFromName(const std::wstring& rawName) {
     return 0;
 }
 
-// Parses "Ctrl+Shift+F7" style text. Returns false if the key name is unknown.
+// Parses "Ctrl+Shift+F7" style text. Empty or "None" = no key. Returns false if the key name
+// is unknown.
 bool Parse(const std::wstring& text, Binding& out) {
     Binding b;
+    if (text.empty() || Lower(text) == L"none") {
+        out = b;  // vk 0: never fires
+        return true;
+    }
     size_t start = 0;
     while (start <= text.size()) {
         size_t plus = text.find(L'+', start);
@@ -136,41 +142,20 @@ bool Parse(const std::wstring& text, Binding& out) {
     return true;
 }
 
-void WriteDefaultSettings(const std::wstring& path) {
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"w") || !f) return;
-    fputs("; TAShonored settings. Changes apply the next time TAShonored is loaded.\n"
-          "; Keys: A-Z, 0-9, F1-F24, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock,\n"
-          ";       Up, Down, Left, Right, Space, Tab, Backspace, Enter, Numpad0-9, NumpadAdd,\n"
-          ";       NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal, Comma, Period, Minus,\n"
-          ";       Equals, Semicolon, Slash, Backtick, LeftBracket, Backslash, RightBracket, Quote,\n"
-          ";       MouseMiddle, Mouse4, Mouse5\n"
-          "; Modifiers: Ctrl+, Shift+, Alt+   (e.g. Ctrl+Shift+F7)\n\n[Hotkeys]\n",
-          f);
-    for (const auto& a : kActions) fprintf(f, "%-12ls= %-12ls ; %s\n", a.name, a.defaultKey, a.description);
-    fclose(f);
-}
-
 bool IsKeyDown(int virtualKey) { return (GetAsyncKeyState(virtualKey) & 0x8000) != 0; }
 
 }  // namespace
 
 void LoadSettings() {
-    std::wstring path = paths::DataFile(L"settings.ini");
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) WriteDefaultSettings(path);
-
     for (size_t i = 0; i < size_t(Action::Count); ++i) {
         const ActionInfo& a = kActions[i];
-        wchar_t buffer[64]{};
-        GetPrivateProfileStringW(L"Hotkeys", a.name, a.defaultKey, buffer, 64, path.c_str());
-        std::wstring text = buffer;
-        if (size_t semicolon = text.find(L';'); semicolon != std::wstring::npos) text.resize(semicolon);
+        std::wstring text = settings::GetString(L"Hotkeys", a.name, a.defaultKey);
         if (!Parse(text, g_bindings[i])) {
             LOG("settings.ini: unknown key '%ls' for %ls, using %ls", text.c_str(), a.name, a.defaultKey);
             Parse(a.defaultKey, g_bindings[i]);
         }
     }
-    LOG("Hotkeys loaded from %ls", path.c_str());
+    LOG("Hotkeys loaded");
 }
 
 void Poll() {
@@ -195,6 +180,16 @@ void Poll() {
             case Action::ResetSpeed: timectl::ResetSpeed(); break;
             case Action::Pause: timectl::TogglePause(); break;
             case Action::Step: timectl::StepFrame(); break;
+            case Action::SavePosition: practice::SavePosition(); break;
+            case Action::LoadPosition: practice::LoadPosition(); break;
+            case Action::ToggleTrail: trail::Toggle(); break;
+            case Action::ToggleNoBlind: noblind::Toggle(); break;
+            case Action::ExportGhost: trail::ExportGhost(); break;
+            case Action::ImportGhost: trail::NextGhost(); break;
+            case Action::RestartAttempt:
+                trail::NewAttempt();
+                overlay::Toast("New attempt");
+                break;
             case Action::Unload: overlay::RequestUnload(); break;
             default: break;
         }

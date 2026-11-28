@@ -45,13 +45,23 @@ struct ScaledMilliseconds {
     }
 };
 
-// The clock hooks run on every thread, very often, so they only take a shared
-// (read) lock. Changing the speed takes the exclusive lock.
-SRWLOCK g_clockLock = SRWLOCK_INIT;
-double g_clockSpeed = 1.0;  // speed applied to the clock right now (0 while paused)
-ScaledQpc g_qpc;
-ScaledMilliseconds g_timeGetTime;
-ScaledMilliseconds g_getTickCount;
+// The clock hooks run on every thread, thousands of times per second, so reading
+// must be as cheap as possible. We use a "seqlock": the writer bumps a counter to an
+// odd number, updates the parameters, then bumps it to even. A reader reads the
+// counter, the clock and the parameters, then the counter again; if the counter was
+// odd or changed in between, a speed change happened meanwhile and it simply retries.
+// Readers never write shared memory, so threads don't slow each other down.
+struct ClockParams {
+    double speed = 1.0;  // speed applied to the clock right now (0 while paused)
+    ScaledQpc qpc;
+    ScaledMilliseconds timeGetTime;
+    ScaledMilliseconds getTickCount;
+};
+std::atomic<uint32_t> g_sequence{0};
+ClockParams g_params;
+std::mutex g_writeLock;
+// Until the speed is changed for the first time, virtual time == real time: skip all math.
+std::atomic<bool> g_identity{true};
 
 int64_t RealQpc() {
     LARGE_INTEGER v;
@@ -59,37 +69,55 @@ int64_t RealQpc() {
     return v.QuadPart;
 }
 
+// Calls `readReal` and converts the result with consistent parameters (see above).
+template <class ReadReal, class Convert>
+auto ReadClock(ReadReal readReal, Convert convert) {
+    for (;;) {
+        uint32_t before = g_sequence.load(std::memory_order_acquire);
+        if (before & 1) continue;  // a speed change is in progress
+        auto real = readReal();
+        ClockParams params = g_params;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_sequence.load(std::memory_order_relaxed) == before) return convert(real, params);
+    }
+}
+
 BOOL WINAPI HookedQpc(LARGE_INTEGER* out) {
-    if (!out) return g_origQpc(out);
-    AcquireSRWLockShared(&g_clockLock);
-    LARGE_INTEGER real;
-    BOOL ok = g_origQpc(&real);
-    if (ok) out->QuadPart = g_qpc.Get(real.QuadPart, g_clockSpeed);
-    ReleaseSRWLockShared(&g_clockLock);
+    if (!out || g_identity.load(std::memory_order_relaxed)) return g_origQpc(out);
+    BOOL ok = TRUE;
+    out->QuadPart = ReadClock(
+        [&] {
+            LARGE_INTEGER real;
+            ok = g_origQpc(&real);
+            return real.QuadPart;
+        },
+        [](int64_t real, const ClockParams& c) { return c.qpc.Get(real, c.speed); });
     return ok;
 }
 
 DWORD WINAPI HookedTimeGetTime() {
-    AcquireSRWLockShared(&g_clockLock);
-    DWORD v = g_timeGetTime.Get(g_origTimeGetTime(), g_clockSpeed);
-    ReleaseSRWLockShared(&g_clockLock);
-    return v;
+    if (g_identity.load(std::memory_order_relaxed)) return g_origTimeGetTime();
+    return ReadClock([] { return uint32_t(g_origTimeGetTime()); },
+                     [](uint32_t real, const ClockParams& c) { return c.timeGetTime.Get(real, c.speed); });
 }
 
 DWORD WINAPI HookedGetTickCount() {
-    AcquireSRWLockShared(&g_clockLock);
-    DWORD v = g_getTickCount.Get(g_origGetTickCount(), g_clockSpeed);
-    ReleaseSRWLockShared(&g_clockLock);
-    return v;
+    if (g_identity.load(std::memory_order_relaxed)) return g_origGetTickCount();
+    return ReadClock([] { return uint32_t(g_origGetTickCount()); },
+                     [](uint32_t real, const ClockParams& c) { return c.getTickCount.Get(real, c.speed); });
 }
 
 void ApplyClockSpeed(double speed) {
-    AcquireSRWLockExclusive(&g_clockLock);
-    g_qpc.Rebase(RealQpc(), g_clockSpeed);
-    if (g_origTimeGetTime) g_timeGetTime.Rebase(g_origTimeGetTime(), g_clockSpeed);
-    if (g_origGetTickCount) g_getTickCount.Rebase(g_origGetTickCount(), g_clockSpeed);
-    g_clockSpeed = speed;
-    ReleaseSRWLockExclusive(&g_clockLock);
+    std::lock_guard lock(g_writeLock);
+    g_sequence.fetch_add(1, std::memory_order_acq_rel);  // odd: readers wait
+    ClockParams p = g_params;
+    p.qpc.Rebase(RealQpc(), p.speed);
+    if (g_origTimeGetTime) p.timeGetTime.Rebase(g_origTimeGetTime(), p.speed);
+    if (g_origGetTickCount) p.getTickCount.Rebase(g_origGetTickCount(), p.speed);
+    p.speed = speed;
+    g_params = p;
+    g_identity.store(false, std::memory_order_relaxed);
+    g_sequence.fetch_add(1, std::memory_order_release);  // even: done
 }
 
 // --- Pause / step state machine ---

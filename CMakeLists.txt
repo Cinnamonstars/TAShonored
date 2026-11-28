@@ -61,7 +61,13 @@ add_library(TAShonored SHARED
     src/dll/render_hook.cpp
     src/dll/overlay.cpp
     src/dll/time_control.cpp
-    src/dll/hotkeys.cpp)
+    src/dll/hotkeys.cpp
+    src/dll/settings.cpp
+    src/dll/world_draw.cpp
+    src/dll/trail.cpp
+    src/dll/practice.cpp
+    src/dll/noblind.cpp
+    src/dll/savefiles.cpp)
 target_link_libraries(TAShonored PRIVATE imgui minhook d3d9)
 target_compile_definitions(TAShonored PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX
