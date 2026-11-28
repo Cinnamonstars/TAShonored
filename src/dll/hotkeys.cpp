@@ -10,6 +10,7 @@
 #include "noblind.h"
 #include "overlay.h"
 #include "practice.h"
+#include "replay.h"
 #include "settings.h"
 #include "time_control.h"
 #include "trail.h"
@@ -63,7 +64,9 @@ constexpr ActionInfo kActions[] = {
     {L"Step", L"Delete"},            {L"SavePosition", L"F7"},        {L"LoadPosition", L"F8"},
     {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
     {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"ToggleFixedStep", L""},
-    {L"ReseedTrace", L""},           {L"Unload", L"Ctrl+End"},
+    {L"ReseedTrace", L""},           {L"RecordInputs", L""},          {L"ReplayInputs", L""},
+    {L"StopInputs", L""},
+    {L"Unload", L"Ctrl+End"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
 
@@ -183,7 +186,14 @@ void Poll() {
             case Action::Pause: timectl::TogglePause(); break;
             case Action::Step: timectl::StepFrame(); break;
             case Action::SavePosition: practice::SavePosition(); break;
-            case Action::LoadPosition: practice::LoadPosition(); break;
+            case Action::LoadPosition:
+                // Teleporting would ruin a recording (and it writes the pawn mid-frame).
+                if (replay::Busy()) {
+                    overlay::Toast("Position load is off while recording");
+                } else {
+                    practice::LoadPosition();
+                }
+                break;
             case Action::ToggleTrail: trail::Toggle(); break;
             case Action::ToggleNoBlind: noblind::Toggle(); break;
             case Action::ExportGhost: trail::ExportGhost(); break;
@@ -194,6 +204,9 @@ void Poll() {
                 break;
             case Action::ToggleFixedStep: determinism::ToggleFixedStep(); break;
             case Action::ReseedTrace: determinism::ReseedAndTrace(); break;
+            case Action::RecordInputs: replay::ToggleRecord(); break;
+            case Action::ReplayInputs: replay::ToggleReplay(); break;
+            case Action::StopInputs: replay::Stop(); break;
             case Action::Unload: overlay::RequestUnload(); break;
             default: break;
         }
@@ -201,5 +214,13 @@ void Poll() {
 }
 
 const char* Label(Action action) { return g_bindings[size_t(action)].label.c_str(); }
+
+std::vector<int> BoundVirtualKeys() {
+    std::vector<int> keys;
+    for (const Binding& b : g_bindings) {
+        if (b.vk) keys.push_back(b.vk);
+    }
+    return keys;
+}
 
 }  // namespace tas::hotkeys

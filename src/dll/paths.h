@@ -1,8 +1,9 @@
 #pragma once
 #include <string>
 
-// Where TAShonored keeps its files: %LOCALAPPDATA%\TAShonored\
-// (log, saved panel layout). The loader also puts the injected DLL copy in its bin\ subfolder.
+// Where TAShonored keeps its files: the folder %LOCALAPPDATA%\TAShonored (log, settings,
+// saved panel layout). The loader also puts the injected DLL copy in its bin subfolder.
+// (A comment line must not end in a backslash: C++ would join the next line onto it.)
 namespace tas::paths {
 const std::wstring& DataDir();
 std::wstring DataFile(const wchar_t* name);

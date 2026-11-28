@@ -395,3 +395,66 @@ the end, stops when a job reports it isn't done, and refills from a pending list
 fixed step + reseed at load start and end + lockstep clock. The remaining split moves one NPC's
 eye-blink job by a frame. That changes every random number after it, but so far not the
 player. If replays drift, the traces show where, and this queue is the first suspect.
+
+## 9. Input recording and replay (milestone 5)
+
+**Where input enters the game.** Every device ends up in the game viewport client's three C++
+input functions: `InputKey` (a key name like `SpaceBar` plus Pressed / Released / Repeat),
+`InputAxis` (a name like `MouseX` plus an amount) and `InputChar` (typed text). The viewport
+client is an UnrealScript object (`GEngine.GameViewport`) that also implements the C++ interface
+`FViewportClient`, so it has a second vtable pointer at +0x38. Its slots 6, 8 and 10 are the three
+functions (0x6BA1F0, 0x6BA440, 0x6C18A0). They were picked out by the size of their arguments: a
+function's `ret N` says how many bytes of arguments it removes from the stack (InputKey and
+InputAxis take 7 four-byte values, `ret 1Ch`; InputChar 3, `ret 0Ch`).
+
+**What the probe saw** (a logging-only build, 2026-11-28):
+- Every event arrives on the game thread, *inside* the engine's tick, after our frame hook. They
+  all come from one function, `UWindowsClient::Tick` (0x9C9EA0, called by the engine's tick as
+  `GEngine.Client->Tick(DeltaTime)`). It first works through queued window messages (keys, mouse
+  buttons, typed characters, 0x9C990E), then polls the mouse (0x9C9F0A): movement as whole
+  mouse counts (`MouseX 14`), the wheel, and a `Repeat` every frame while a mouse button is held.
+- The Windows message pump runs at the *end* of a frame. Its key messages are only queued there
+  and handed to the game in the next frame's tick. So an event belongs to the frame whose tick
+  delivers it, and that's how a recording labels it.
+- Mouse movement only comes when it's not zero. Keyboard auto-repeat shows up as `Repeat` events
+  at Windows' own repeat rate.
+- **The game also reads the keyboard directly**, which a replay has to cover too. Every frame,
+  `GetKeyState` is called for 5 modifier keys (0x9C459F to 0x9C45C8), about 100 more times in
+  a scan of held keys (0x9C7694, next to the code that makes the held-button `Repeat` events), and
+  twice more (0x9C76B0/0x9C76D1). `GetCursorPos` is called 3 times a frame (0x9C35F3/3623/3653).
+  So a recording also stores, per frame, which keys those reads saw as held and where the cursor
+  was, and a replay answers those reads from the recording.
+
+The probe also confirmed the plan's frame layout: the engine's frame hook (section 8) starts each
+frame, input arrives during that frame's tick, and a replay hands the recorded input over at the
+start of `UWindowsClient::Tick`, exactly where real input would arrive.
+
+**A hang, and why.** The first recording build froze the game at the end of a load. The plan
+had been to block all input from the start of a load to frame 0, so that recording and replay
+see the same thing. But Dishonored's loading screen waits for "press any key" once the level is
+loaded (`bAlwaysAutoStart=false` in `DishonoredEngine.ini`, with only the main menus in
+`MapsToAutoStart`). The loading flag stays set until that key arrives, so the key was blocked,
+and the game waited forever. Input during a load now always goes through. Frame 0 comes after
+that key press, so it isn't part of a recording anyway.
+
+**Recording and replay work (2026-11-28).** Two recordings in `L_Pub_Day_P` (the Hound Pits
+intermission): 8968 and 6530 frames of real play, including blinks, floor clips, slip clips,
+cutscenes and fps binds. Both replays from the same quicksave kept the player exactly in sync,
+to the last bit, on every frame to the end. The random numbers drifted partway through both
+(frame 1778 and frame 5279), the known face-animation wobble from section 8, and it never reached
+the player. The loads matched too: 366 random numbers and the same hash each time.
+
+How a replay works, briefly:
+- It reads the file on the hotkey thread (not the game's), turns key names back into FName
+  indices (`game::FindName`, which reads the engine's name table once) and hands the result to
+  the game thread as a `shared_ptr` to a const object.
+- At the start of `UWindowsClient::Tick` each frame it calls the original viewport-client
+  functions with that frame's events, and drops all real ones.
+- The game's own `GetKeyState` and `GetCursorPos` calls are answered from the recording.
+- Each frame runs at the fps the recording says (an fps override in `determinism.cpp`).
+- At each frame's start it compares the player with the checkpoint. Positions are compared
+  exactly, because a deterministic replay doesn't drift at all.
+
+**A clamp that was wrong.** The fixed step had a 10 fps minimum, so the 2.46 and 5 fps binds
+were recorded and replayed as 10 fps. That's consistent between record and replay, but not what
+the real game does with those binds, and low-fps tricks depend on it. The minimum is now 1 fps.

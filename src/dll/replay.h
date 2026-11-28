@@ -1,0 +1,85 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// Input recording and replay (milestone 5, docs/devlog.md section 9).
+//
+// Recording starts at a save load: arm it, load a save, and from the first frame after the
+// loading screen (frame 0, the same moment the random numbers are reseeded) every input event
+// the game receives is written to a text file, tagged with its frame. Each frame also gets a
+// checkpoint (the player's position, velocity, view and the random-number hash).
+//
+// Replay works the same way round: arm it with a recording, load the same save, and from frame 0
+// the recorded events are handed to the game instead of your real input. Each frame is compared
+// with its checkpoint, so the panel can say whether the replay is still in sync, and if not,
+// from which frame.
+namespace tas::replay {
+
+enum class Mode {
+    Idle,
+    ArmedRecord,  // waiting for a load to start recording
+    Recording,
+    ArmedReplay,  // a recording is loaded; waiting for a load to start replaying it
+    Replaying,
+};
+
+// One input event, as the game's viewport client received it.
+struct Event {
+    char kind;            // 'K' InputKey, 'A' InputAxis, 'C' InputChar
+    int32_t controller;
+    int32_t name;         // FName index of the key ("SpaceBar", "MouseX"); 0 for InputChar
+    int32_t nameNumber;   // FName number suffix (almost always 0)
+    int32_t event;        // InputKey: 0 Pressed, 1 Released, 2 Repeat, 3 DoubleClick, 4 Axis
+    float amount;         // InputKey: how far it's pressed (1 for keys)
+    float delta;          // InputAxis: the movement
+    float deltaTime;      // InputAxis: the frame time the engine passed along
+    int32_t gamepad;
+    uint32_t character;   // InputChar
+};
+
+Mode GetMode();
+bool Busy();  // not idle: position load (F8) and the research controls are locked
+
+// Panel and hotkeys (any thread):
+void ToggleRecord();  // idle -> armed, armed -> idle, recording -> stop
+void ToggleReplay();  // idle -> armed with the selected recording, armed -> idle, replaying -> stop
+void Stop();
+std::string LastFile();     // the last recording's file name (the folder is %LOCALAPPDATA%\TAShonored\replays)
+uint32_t RecordedFrames();  // frames so far in the current (or last) recording
+// The recordings in the replays folder, newest first. `rescan` reads the folder again.
+std::vector<std::string> Recordings(bool rescan);
+int SelectedRecording();  // index into Recordings()
+void SelectRecording(int index);
+
+struct ReplayStatus {
+    std::string file;
+    uint32_t frame = 0, frames = 0;   // where the replay is / its length
+    int32_t rngDriftFrame = -1;       // first frame whose random-number hash differed (-1 = none)
+    int32_t desyncFrame = -1;         // first frame where the player's position or view differed
+    float desyncDistance = 0.0f;      // how far off the player was there
+    std::string warning;              // e.g. a different map or save than the recording's
+    bool finished = false;            // the last replay ran to its end
+};
+ReplayStatus Status();
+
+void Tick();  // hotkey thread, every few ms: reads the file for a replay that was asked for
+
+// From determinism.cpp's frame hook (game thread):
+void OnLoadStart();
+void OnLoadEnd();   // frame 0 starts (right after the reseed)
+void OnFrame();     // start of every frame, before the world ticks
+// From input_hook.cpp (game thread):
+void OnClientTick();  // UWindowsClient::Tick: a replay hands over this frame's events here
+// Returns false to keep a real event from the game (TAShonored's own hotkeys while armed or
+// recording, and every real event during a replay). Outermost calls only.
+bool HandleRealEvent(const Event& event);
+void NoteKeyRead(int virtualKey, short result);  // GetKeyState / GetAsyncKeyState (recording)
+void NoteCursorRead(long x, long y);             // GetCursorPos (recording)
+bool ReplayKeyRead(int virtualKey, short& result);  // replaying: the recorded answer
+bool ReplayCursorRead(long& x, long& y);
+
+void Shutdown();           // on unload, before the hooks are disabled
+void FinishAfterUnhook();  // on unload, after: closes an open recording
+
+}  // namespace tas::replay

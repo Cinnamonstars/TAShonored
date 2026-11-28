@@ -15,7 +15,9 @@
 #include "game.h"
 #include "log.h"
 #include "paths.h"
+#include "replay.h"
 #include "settings.h"
+#include "stackwalk.h"
 #include "time_control.h"
 
 namespace tas::determinism {
@@ -40,6 +42,11 @@ constexpr uintptr_t kUseFixedTimeStep = 0x138922C;  // int, read by the engine b
 constexpr uintptr_t kFixedDeltaTime = 0x11ED6B0;    // double, 1/30 s, or 1/N with -FPS=N
 constexpr uintptr_t kDeltaTime = 0x11ED6B8;         // double, the frame's length, passed to Engine.Tick
 constexpr uintptr_t kSRandSeed = 0x13891A8;         // int, appSRand()'s state (0 with -FIXEDSEED)
+// GEngine (DishonoredEngine) and two GameEngine fields from the reflection dump.
+constexpr uintptr_t kEngine = 0x13B51CC;
+constexpr uint32_t kEngineFlags = 0x2B8;           // bitfield holding bSmoothFrameRate
+constexpr uint32_t kSmoothFrameRateBit = 0x200;
+constexpr uint32_t kMaxSmoothedFrameRate = 0x4A8;  // float, the fps cap
 // The exe's import table entries for msvcr90.dll's rand() and srand(): the functions the game calls.
 constexpr uintptr_t kRandImport = 0xF4A460;
 constexpr uintptr_t kSrandImport = 0xF4A378;
@@ -70,6 +77,17 @@ std::atomic<DWORD> g_gameThread{0};  // whoever calls appUpdateTime is the game 
 std::atomic<bool> g_fixedWanted{false};
 std::atomic<float> g_fixedFps{60.0f};
 std::atomic<bool> g_lockstepWanted{true};  // lockstep clock while the fixed step is on
+// The fixed step's fps follows the engine's fps cap, so fps-cap binds ("set Engine
+// MaxSmoothedFrameRate 30") work under the fixed step too. The cap only applies while
+// bSmoothFrameRate is on; otherwise the panel's fps is used.
+std::atomic<bool> g_followCap{true};
+std::atomic<float> g_effectiveFps{60.0f};  // the fps the fixed step uses right now
+std::atomic<float> g_fpsOverride{0.0f};    // set by a replay (0 = none)
+// While inputs are recorded or replayed, fixed step, lockstep and reseed-on-load are locked on.
+std::atomic<bool> g_forced{false};
+// The last load's random numbers (count and hash): two loads of the same save match.
+uint32_t g_lastLoadCalls = 0, g_lastLoadHash = 0;  // game thread only
+bool g_lastLoadValid = false;
 bool g_fixedApplied = false;      // game thread only
 double g_originalFixedDelta = 1.0 / 30.0;
 std::atomic<float> g_lastDeltaMs{0.0f};
@@ -130,27 +148,6 @@ void CountCaller(const uintptr_t (&stack)[3]) {
         c.count = 1;
     } else {
         ++g_callerOverflow;
-    }
-}
-
-// Walks the "frame pointer chain". Most of the game's functions start with
-// push ebp / mov ebp, esp: then [ebp] holds the caller's ebp and [ebp+4] the return address
-// into the caller, so following the saved ebp values climbs the call stack one function at
-// a time. `frame` is our own hook's ebp. Every pointer is checked to lie inside this thread's
-// stack before it's read, so a function that uses ebp for something else can't crash us; we
-// just stop there (0) or get an address from further up.
-void WalkStack(uintptr_t frame, uintptr_t (&stack)[3]) {
-    auto* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());  // the thread's info block: stack range
-    uintptr_t low = reinterpret_cast<uintptr_t>(tib->StackLimit);
-    uintptr_t high = reinterpret_cast<uintptr_t>(tib->StackBase);
-    for (uintptr_t& out : stack) {
-        out = 0;
-        if (frame < low || frame + 8 > high) return;
-        const auto* f = reinterpret_cast<const uintptr_t*>(frame);
-        out = f[1];
-        uintptr_t next = f[0];
-        if (next <= frame) return;  // callers' frames are always higher up the stack
-        frame = next;
     }
 }
 
@@ -319,12 +316,36 @@ void ReseedAtLoadStart() {
     g_loadStartOtherCalls = g_otherRandCalls;
 }
 
+// The engine's fps cap, or 0 when it's uncapped (bSmoothFrameRate off).
+float EngineFpsCap() {
+    uintptr_t engine = Global<uintptr_t>(kEngine);
+    if (!engine) return 0.0f;
+    uint32_t flags = *reinterpret_cast<const uint32_t*>(engine + kEngineFlags);
+    if (!(flags & kSmoothFrameRateBit)) return 0.0f;
+    return *reinterpret_cast<const float*>(engine + kMaxSmoothedFrameRate);
+}
+
+double CurrentFixedFps() {
+    float fps = g_fixedFps;
+    if (float replayFps = g_fpsOverride; replayFps > 0.0f) {
+        fps = replayFps;  // a replay plays each frame at the fps it was recorded at
+    } else if (g_followCap) {
+        float cap = EngineFpsCap();
+        // Low caps are real tricks (2.46 fps binds), so only nonsense values are clamped.
+        if (cap > 0.0f) fps = std::clamp(cap, 1.0f, 1000.0f);
+    }
+    if (fps != g_effectiveFps.load() && g_fixedApplied) LOG("Fixed step: %.0f fps", fps);
+    g_effectiveFps = fps;
+    return fps;
+}
+
 // --- The per-frame hook (game thread) ---
 void BeforeFrame() {
     // Fixed time step, applied here so the engine never sees a half-made change.
     bool wanted = g_fixedWanted;
+    double fps = CurrentFixedFps();
     if (wanted) {
-        Global<double>(kFixedDeltaTime) = 1.0 / double(g_fixedFps.load());
+        Global<double>(kFixedDeltaTime) = 1.0 / fps;
         Global<int32_t>(kUseFixedTimeStep) = 1;
     } else if (g_fixedApplied) {
         Global<int32_t>(kUseFixedTimeStep) = 0;
@@ -340,13 +361,17 @@ void BeforeFrame() {
     // number, see HookedRand), and when it ends, the first well-defined moment after a load.
     bool loading = game::IsLoading();
     if (loading && g_trace) StopTrace("a loading screen started");
+    if (loading && !g_wasLoading) replay::OnLoadStart();
     if (loading && !g_wasLoading && !g_loadSeeded && g_reseedOnLoad) ReseedAtLoadStart();
-    if (g_wasLoading && !loading) {
+    bool loadEnded = g_wasLoading && !loading;
+    if (loadEnded) {
+        g_lastLoadValid = g_loadSeeded;
         if (g_loadSeeded) {
             // Two loads of the same save should match here if loading itself is deterministic.
+            g_lastLoadCalls = g_gameRandCalls - g_loadStartGameCalls;
+            g_lastLoadHash = g_gameRandHash;
             LOG("Load finished: %u rand() calls on the game thread (results hash %08X), %u on other threads",
-                g_gameRandCalls - g_loadStartGameCalls, g_gameRandHash.load(),
-                g_otherRandCalls - g_loadStartOtherCalls);
+                g_lastLoadCalls, g_lastLoadHash, g_otherRandCalls - g_loadStartOtherCalls);
         }
         g_loadSeeded = false;
         if (g_reseedOnLoad) g_reseedRequested = true;
@@ -356,6 +381,8 @@ void BeforeFrame() {
         Reseed();
         StartTrace();
     }
+    // Frame 0 of a recording: only at the end of a real load (the manual "Now" reseed doesn't count).
+    if (loadEnded) replay::OnLoadEnd();
 }
 
 void AfterFrame() {
@@ -370,7 +397,10 @@ void AfterFrame() {
     g_gamePerFrame = gameDelta;
     g_otherPerFrame = otherDelta;
     if (g_trace) WriteTraceLine(delta, gameDelta, otherDelta);
+    replay::OnFrame();  // checkpoints and the previous frame's inputs
 }
+
+std::atomic<uint32_t> g_frameCounter{0};  // engine frames since TAShonored was loaded
 
 void __cdecl HookedUpdateTime() {
     ++g_threadsInHook;
@@ -378,6 +408,7 @@ void __cdecl HookedUpdateTime() {
     DWORD expected = 0;
     if (g_gameThread.compare_exchange_strong(expected, self)) LOG("Game thread is %lu", self);
     if (self == g_gameThread) {
+        g_frameCounter.fetch_add(1, std::memory_order_relaxed);
         BeforeFrame();
         g_origUpdateTime();
         AfterFrame();
@@ -400,6 +431,7 @@ bool Install() {
     g_fixedSeedFlag = CommandLineHas(L"fixedseed");
     g_fixedFps = std::clamp(settings::GetFloat(L"Research", L"FixedStepFps", 60.0f), 10.0f, 1000.0f);
     g_lockstepWanted = settings::GetString(L"Research", L"LockstepClock", L"1") != L"0";
+    g_followCap = settings::GetString(L"Research", L"FixedStepFollowsCap", L"1") != L"0";
     g_seed = uint32_t(wcstoul(settings::GetString(L"Research", L"Seed", L"0").c_str(), nullptr, 10));
     g_traceLength = std::clamp(settings::GetFloat(L"Research", L"TraceSeconds", 15.0f), 1.0f, 600.0f);
     LOG("Determinism: GFixedDeltaTime %.6f s (%.2f fps), -BENCHMARK %s, -FIXEDSEED %s, GSRandSeed %u",
@@ -445,16 +477,29 @@ void WaitIdle() {
 }
 
 bool Available() { return g_available; }
+uint32_t GameThreadId() { return g_gameThread; }
+uint32_t FrameCounter() { return g_frameCounter.load(std::memory_order_relaxed); }
 
+// While inputs are recorded or replayed (g_forced), the controls that change how the game
+// runs are locked: changing them mid-recording would make the recording useless.
 bool FixedStepOn() { return g_available && (g_fixedWanted || g_benchmarkFlag); }
 void ToggleFixedStep() {
-    if (g_available) g_fixedWanted = !g_fixedWanted;
+    if (g_available && !g_forced) g_fixedWanted = !g_fixedWanted;
 }
 float FixedStepFps() { return g_fixedFps; }
-void SetFixedStepFps(float fps) { g_fixedFps = std::clamp(fps, 10.0f, 1000.0f); }
+void SetFixedStepFps(float fps) {
+    if (!g_forced) g_fixedFps = std::clamp(fps, 10.0f, 1000.0f);
+}
+float EffectiveFps() { return g_effectiveFps; }
+bool FollowCap() { return g_followCap; }
+void ToggleFollowCap() {
+    if (!g_forced) g_followCap = !g_followCap;
+}
 bool LaunchedWithBenchmark() { return g_benchmarkFlag; }
 bool LockstepClock() { return g_lockstepWanted; }
-void ToggleLockstepClock() { g_lockstepWanted = !g_lockstepWanted; }
+void ToggleLockstepClock() {
+    if (!g_forced) g_lockstepWanted = !g_lockstepWanted;
+}
 double LastDeltaMs() { return g_lastDeltaMs; }
 
 RngInfo Rng() {
@@ -468,9 +513,29 @@ RngInfo Rng() {
     return r;
 }
 bool ReseedOnLoad() { return g_reseedOnLoad; }
-void ToggleReseedOnLoad() { g_reseedOnLoad = !g_reseedOnLoad; }
+void ToggleReseedOnLoad() {
+    if (!g_forced) g_reseedOnLoad = !g_reseedOnLoad;
+}
 void ReseedAndTrace() {
-    if (g_available) g_reseedRequested = true;
+    if (g_available && !g_forced) g_reseedRequested = true;
+}
+
+void SetForcedForInputs(bool on) {
+    if (on) {
+        g_fixedWanted = true;
+        g_lockstepWanted = true;
+        g_reseedOnLoad = true;
+    }
+    g_forced = on;
+}
+bool ControlsLocked() { return g_forced; }
+void SetFpsOverride(float fps) { g_fpsOverride = fps; }
+uint32_t Seed() { return g_seed; }
+uint32_t RandHash() { return g_gameRandHash; }
+bool LastLoadRng(uint32_t& calls, uint32_t& hash) {
+    calls = g_lastLoadCalls;
+    hash = g_lastLoadHash;
+    return g_lastLoadValid;
 }
 
 bool Tracing() { return g_tracing; }

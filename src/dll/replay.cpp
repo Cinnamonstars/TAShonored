@@ -1,0 +1,983 @@
+#include "replay.h"
+
+#include <windows.h>
+#include <shlobj.h>  // SHGetFolderPathW: the Documents folder
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "determinism.h"
+#include "game.h"
+#include "hotkeys.h"
+#include "input_hook.h"
+#include "log.h"
+#include "overlay.h"
+#include "paths.h"
+
+namespace tas::replay {
+namespace {
+
+// =====================================================================================
+// Shared state
+// =====================================================================================
+
+// Shared with the panel and hotkey threads.
+std::atomic<Mode> g_mode{Mode::Idle};
+std::atomic<bool> g_stopRequested{false};
+std::atomic<bool> g_replayRequested{false};  // ToggleReplay from the panel: handled in Tick()
+std::atomic<uint32_t> g_framesSoFar{0};
+char g_lastFile[96] = "";
+std::atomic<bool> g_lastFileReady{false};
+
+constexpr uint32_t kFnvOffset = 2166136261u;
+constexpr uint32_t kFnvPrime = 16777619u;
+
+const char* const kEventNames[] = {"Pressed", "Released", "Repeat", "DoubleClick", "Axis"};
+
+const char* EventName(int32_t event) { return event >= 0 && event < 5 ? kEventNames[event] : "?"; }
+
+std::string Lower(std::string s) {
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::wstring ReplayDir() { return paths::DataFile(L"replays"); }
+
+std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }  // ASCII file names
+
+// The engine's name for a Windows virtual key, for the keys TAShonored's hotkeys can use.
+std::string UnrealKeyName(int vk) {
+    static const char* const digits[] = {"Zero", "One", "Two", "Three", "Four",
+                                         "Five", "Six", "Seven", "Eight", "Nine"};
+    if (vk >= 'A' && vk <= 'Z') return std::string(1, char(vk));
+    if (vk >= '0' && vk <= '9') return digits[vk - '0'];
+    if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return std::string("NumPad") + digits[vk - VK_NUMPAD0];
+    switch (vk) {
+        case VK_INSERT: return "Insert";
+        case VK_DELETE: return "Delete";
+        case VK_HOME: return "Home";
+        case VK_END: return "End";
+        case VK_PRIOR: return "PageUp";
+        case VK_NEXT: return "PageDown";
+        case VK_PAUSE: return "Pause";
+        case VK_SCROLL: return "ScrollLock";
+        case VK_UP: return "Up";
+        case VK_DOWN: return "Down";
+        case VK_LEFT: return "Left";
+        case VK_RIGHT: return "Right";
+        case VK_SPACE: return "SpaceBar";
+        case VK_TAB: return "Tab";
+        case VK_BACK: return "BackSpace";
+        case VK_RETURN: return "Enter";
+        case VK_LBUTTON: return "LeftMouseButton";
+        case VK_RBUTTON: return "RightMouseButton";
+        case VK_MBUTTON: return "MiddleMouseButton";
+        case VK_XBUTTON1: return "ThumbMouseButton";
+        case VK_XBUTTON2: return "ThumbMouseButton2";
+        case VK_ADD: return "Add";
+        case VK_SUBTRACT: return "Subtract";
+        case VK_MULTIPLY: return "Multiply";
+        case VK_DIVIDE: return "Divide";
+        case VK_DECIMAL: return "Decimal";
+        default: return {};
+    }
+}
+
+// Is this key one of TAShonored's hotkeys (or the panel's click button in interact mode)?
+// Those shouldn't reach the game, or end up in a recording, while inputs are recorded.
+std::unordered_map<int32_t, bool> g_ourKeyCache;  // game thread only
+
+bool IsOurKey(int32_t nameIndex) {
+    std::string name = Lower(game::NameText(nameIndex));
+    if (overlay::InteractModeOn() && name == Lower(UnrealKeyName(overlay::ClickButtonVk()))) return true;
+    auto cached = g_ourKeyCache.find(nameIndex);
+    if (cached != g_ourKeyCache.end()) return cached->second;
+    bool ours = false;
+    for (int vk : hotkeys::BoundVirtualKeys()) {
+        if (!name.empty() && Lower(UnrealKeyName(vk)) == name) ours = true;
+    }
+    g_ourKeyCache[nameIndex] = ours;
+    return ours;
+}
+
+// A hash of the game's input settings file (key binds, mouse sensitivity, invert, smoothing):
+// a replay only does the same thing with the same settings.
+uint32_t InputSettingsHash() {
+    wchar_t documents[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, documents))) return 0;
+    std::wstring path =
+        std::wstring(documents) + L"\\My Games\\Dishonored\\DishonoredGame\\Config\\DishonoredInput.ini";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") || !f) return 0;
+    uint32_t hash = kFnvOffset;
+    int c;
+    while ((c = fgetc(f)) != EOF) hash = (hash ^ uint32_t(c)) * kFnvPrime;
+    fclose(f);
+    return hash;
+}
+
+// =====================================================================================
+// Recording (game thread only)
+// =====================================================================================
+
+FILE* g_file = nullptr;
+bool g_frameRunning = false;  // a recorded frame has started (its checkpoint is written)
+uint32_t g_frame = 0;         // the recorded (or replayed) frame that's running now
+std::vector<Event> g_events;  // inputs delivered during the running frame
+// What the game's direct keyboard reads (GetKeyState / GetAsyncKeyState) returned this frame:
+// the first answer per key. All of them happen before the message pump at the end of the frame.
+short g_keys[256]{};
+bool g_keyRead[256]{};
+short g_writtenKeys[256]{};   // the last set written to the file
+POINT g_cursor{}, g_writtenCursor{};
+bool g_cursorRead = false, g_cursorWritten = false;
+float g_writtenFps = 0.0f;
+uint32_t g_framesSinceFlush = 0;
+
+void AppendEvent(std::string& line, const Event& e) {
+    char text[192];
+    std::string name = e.kind == 'C' ? std::string() : game::NameText(e.name);
+    if (name.empty()) name = "?";  // shouldn't happen
+    if (e.nameNumber) name += "#" + std::to_string(e.nameNumber);
+    if (e.kind == 'K') {
+        snprintf(text, sizeof(text), "K %s %s", name.c_str(), EventName(e.event));
+        line += text;
+        if (e.amount != 1.0f) {
+            snprintf(text, sizeof(text), " a=%.9g", e.amount);
+            line += text;
+        }
+    } else if (e.kind == 'A') {
+        // %.9g writes a float with enough digits to read back the exact same value.
+        snprintf(text, sizeof(text), "A %s %.9g %.9g", name.c_str(), e.delta, e.deltaTime);
+        line += text;
+    } else {
+        snprintf(text, sizeof(text), "C %X", e.character);
+        line += text;
+    }
+    if (e.controller) line += " c=" + std::to_string(e.controller);
+    if (e.gamepad) line += " g";
+}
+
+// Everything the running frame received: its input events, then the direct keyboard and cursor
+// reads if they changed since the last frame that wrote them.
+void FlushFrame() {
+    if (!g_file || !g_frameRunning) return;
+    if (!g_events.empty()) {
+        std::string line = std::to_string(g_frame);
+        for (size_t i = 0; i < g_events.size(); ++i) {
+            line += i == 0 ? " " : " | ";
+            AppendEvent(line, g_events[i]);
+        }
+        fprintf(g_file, "%s\n", line.c_str());
+    }
+    short now[256];
+    for (int vk = 0; vk < 256; ++vk) now[vk] = g_keyRead[vk] ? g_keys[vk] : short(0);
+    if (std::memcmp(now, g_writtenKeys, sizeof(now)) != 0) {
+        fprintf(g_file, "keys %u", g_frame);
+        for (int vk = 0; vk < 256; ++vk) {
+            if (now[vk]) fprintf(g_file, " %02X:%04X", vk, unsigned(uint16_t(now[vk])));
+        }
+        fputc('\n', g_file);
+        std::memcpy(g_writtenKeys, now, sizeof(now));
+    }
+    if (g_cursorRead &&
+        (!g_cursorWritten || g_cursor.x != g_writtenCursor.x || g_cursor.y != g_writtenCursor.y)) {
+        fprintf(g_file, "cursor %u %ld %ld\n", g_frame, g_cursor.x, g_cursor.y);
+        g_writtenCursor = g_cursor;
+        g_cursorWritten = true;
+    }
+    g_events.clear();
+    std::memset(g_keyRead, 0, sizeof(g_keyRead));
+    g_cursorRead = false;
+}
+
+// The state at the start of a frame, before the world ticks: where a replay checks it's in sync.
+void WriteCheckpoint() {
+    float fps = determinism::EffectiveFps();
+    if (fps != g_writtenFps) {
+        fprintf(g_file, "fps %u %.9g\n", g_frame, fps);  // the fixed step's fps changed (a bind)
+        g_writtenFps = fps;
+    }
+    game::PlayerSnapshot p = game::ReadPlayer();
+    if (!p.valid) {
+        fprintf(g_file, "check %u -\n", g_frame);
+        return;
+    }
+    fprintf(g_file, "check %u %.9g %.9g %.9g %.9g %.9g %.9g %d %d %08X\n", g_frame, p.position.x, p.position.y,
+            p.position.z, p.velocity.x, p.velocity.y, p.velocity.z, p.view.rotation.yaw, p.view.rotation.pitch,
+            determinism::RandHash());
+}
+
+void FinishRecording(const char* why) {
+    if (g_file) {
+        uint32_t frames = g_frameRunning ? g_frame + 1 : 0;
+        fprintf(g_file, "end=%u\n# stopped: %s\n", frames, why);
+        fclose(g_file);
+        g_file = nullptr;
+        LOG("Recording stopped (%s): %u frames, %s", why, frames, g_lastFile);
+        char toast[96];
+        snprintf(toast, sizeof(toast), "Recording saved: %u frames", frames);
+        overlay::Toast(toast);
+    }
+    g_frameRunning = false;
+    g_events.clear();
+    g_mode = Mode::Idle;
+    determinism::SetForcedForInputs(false);
+}
+
+void StartRecording() {
+    std::wstring dir = ReplayDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char name[96];
+    snprintf(name, sizeof(name), "rec-%04d%02d%02d-%02d%02d%02d.tasinputs", t.wYear, t.wMonth, t.wDay, t.wHour,
+             t.wMinute, t.wSecond);
+    std::wstring path = dir + L"\\" + Widen(name);
+    if (_wfopen_s(&g_file, path.c_str(), L"w") || !g_file) {
+        g_file = nullptr;
+        LOG("Could not create recording %s", name);
+        overlay::Toast("Could not create the recording file (see log)");
+        g_mode = Mode::Idle;
+        determinism::SetForcedForInputs(false);
+        return;
+    }
+    g_lastFileReady = false;
+    strcpy_s(g_lastFile, name);
+    g_lastFileReady = true;
+
+    game::PlayerSnapshot p = game::ReadPlayer();
+    uint32_t loadCalls = 0, loadHash = 0;
+    bool loadKnown = determinism::LastLoadRng(loadCalls, loadHash);
+    fprintf(g_file, "tasinputs=1\n");
+    fprintf(g_file, "tool=TAShonored %s\n", TASHONORED_VERSION);
+    fprintf(g_file, "created=%04d-%02d-%02d %02d:%02d:%02d\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+            t.wSecond);
+    fprintf(g_file, "map=%s\n", game::LevelName().c_str());
+    if (p.valid) {
+        fprintf(g_file, "start=%.9g %.9g %.9g %d %d\n", p.position.x, p.position.y, p.position.z,
+                p.view.rotation.yaw, p.view.rotation.pitch);
+    }
+    if (loadKnown) fprintf(g_file, "load=%u %08X\n", loadCalls, loadHash);
+    fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d\n", determinism::EffectiveFps(),
+            determinism::FollowCap() ? 1 : 0, determinism::Seed(), determinism::LockstepClock() ? 1 : 0);
+    fprintf(g_file, "settings=%08X\n", InputSettingsHash());
+    fprintf(g_file,
+            "# Lines: \"<frame> <event> | <event> ...\" are the inputs the game received during that frame:\n"
+            "#   K <key> Pressed|Released|Repeat|DoubleClick [a=<amount>]   A <axis> <amount> <frame time>   "
+            "C <character, hex>\n"
+            "#   (c=<controller> and g = gamepad when they apply). Frames without input are left out.\n"
+            "# \"keys <frame> <vk>:<state> ...\" = what the game's direct keyboard reads saw, from that frame on.\n"
+            "# \"cursor <frame> x y\" = the cursor position, from that frame on.\n"
+            "# \"fps <frame> <fps>\" = the fixed step's fps, from that frame on.\n"
+            "# \"check <frame> pos(3) vel(3) yaw pitch randhash\" = the state at the frame's start.\n");
+
+    g_frame = 0;
+    g_frameRunning = false;
+    g_events.clear();
+    std::memset(g_keyRead, 0, sizeof(g_keyRead));
+    std::memset(g_writtenKeys, 0, sizeof(g_writtenKeys));
+    g_cursorRead = g_cursorWritten = false;
+    g_writtenFps = 0.0f;
+    g_framesSinceFlush = 0;
+    g_framesSoFar = 0;
+    g_mode = Mode::Recording;
+    LOG("Recording started: %s (map %s)", name, game::LevelName().c_str());
+    overlay::Toast("Recording");
+}
+
+void OnFrameRecording() {
+    if (!g_file) return;
+    if (g_frameRunning) {
+        FlushFrame();  // the frame that just ended
+        ++g_frame;
+    }
+    g_frameRunning = true;
+    WriteCheckpoint();
+    g_framesSoFar = g_frame + 1;
+    // Flush about once a second so a crash doesn't lose the recording.
+    if (++g_framesSinceFlush >= 60) {
+        fflush(g_file);
+        g_framesSinceFlush = 0;
+    }
+}
+
+// =====================================================================================
+// Reading a recording (hotkey thread)
+// =====================================================================================
+
+struct Checkpoint {
+    bool present = false;  // the file has a check line for this frame
+    bool valid = false;    // ...with a player in it
+    float pos[3]{}, vel[3]{};
+    int32_t yaw = 0, pitch = 0;
+    uint32_t hash = 0;
+};
+
+// A parsed recording. Built on the hotkey thread, then only read (by the game thread), so it
+// needs no lock: it's handed over as a shared_ptr to a const object.
+struct Recording {
+    std::string file, map;
+    bool hasStart = false;
+    float start[3]{};
+    bool hasLoad = false;
+    uint32_t loadCalls = 0, loadHash = 0;
+    float fps = 0.0f;
+    uint32_t seed = 0, settings = 0;
+    uint32_t frames = 0;
+    std::vector<std::vector<Event>> events;  // [frame]
+    std::vector<std::pair<uint32_t, std::vector<std::pair<int, short>>>> keys;  // changes, by frame
+    std::vector<std::pair<uint32_t, POINT>> cursor;  // changes, by frame
+    std::vector<std::pair<uint32_t, float>> fpsChanges;
+    std::vector<Checkpoint> checks;  // [frame]
+};
+
+// Turns "K SpaceBar Pressed a=0.5 c=1 g" into an Event. False (with a reason) if it can't.
+bool ParseEvent(const std::string& text, Event& e, std::string& error) {
+    std::vector<std::string> t;
+    for (size_t i = 0; i < text.size();) {
+        while (i < text.size() && text[i] == ' ') ++i;
+        size_t j = i;
+        while (j < text.size() && text[j] != ' ') ++j;
+        if (j > i) t.push_back(text.substr(i, j - i));
+        i = j;
+    }
+    if (t.empty()) {
+        error = "empty event";
+        return false;
+    }
+    e = Event{t[0].size() == 1 ? t[0][0] : '?', 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0};
+    size_t extras = 0;
+    auto resolveName = [&](const std::string& nameText) {
+        std::string base = nameText;
+        if (size_t hash = base.find('#'); hash != std::string::npos) {
+            e.nameNumber = std::atoi(base.c_str() + hash + 1);
+            base.resize(hash);
+        }
+        e.name = game::FindName(base);
+        if (e.name < 0) error = "unknown key name '" + base + "'";
+        return e.name >= 0;
+    };
+    if (e.kind == 'K') {
+        if (t.size() < 3) {
+            error = "K needs a key and an event";
+            return false;
+        }
+        if (!resolveName(t[1])) return false;
+        e.event = -1;
+        for (int i = 0; i < 5; ++i) {
+            if (_stricmp(t[2].c_str(), kEventNames[i]) == 0) e.event = i;
+        }
+        if (e.event < 0) {
+            error = "unknown event '" + t[2] + "'";
+            return false;
+        }
+        extras = 3;
+    } else if (e.kind == 'A') {
+        if (t.size() < 4) {
+            error = "A needs an axis, an amount and a frame time";
+            return false;
+        }
+        if (!resolveName(t[1])) return false;
+        e.event = 4;
+        e.delta = std::strtof(t[2].c_str(), nullptr);  // reads %.9g back to the exact float
+        e.deltaTime = std::strtof(t[3].c_str(), nullptr);
+        extras = 4;
+    } else if (e.kind == 'C') {
+        if (t.size() < 2) {
+            error = "C needs a character code";
+            return false;
+        }
+        e.character = uint32_t(std::strtoul(t[1].c_str(), nullptr, 16));
+        extras = 2;
+    } else {
+        error = "unknown event kind '" + t[0] + "'";
+        return false;
+    }
+    for (size_t i = extras; i < t.size(); ++i) {
+        if (t[i].rfind("a=", 0) == 0) {
+            e.amount = std::strtof(t[i].c_str() + 2, nullptr);
+        } else if (t[i].rfind("c=", 0) == 0) {
+            e.controller = std::atoi(t[i].c_str() + 2);
+        } else if (t[i] == "g") {
+            e.gamepad = 1;
+        }
+    }
+    return true;
+}
+
+// Reads a .tasinputs file. Unknown lines are skipped, so files can carry notes. Errors name the
+// line, because people will edit these files by hand.
+std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& error) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (ReplayDir() + L"\\" + Widen(file)).c_str(), L"r") || !f) {
+        error = "can't open " + file;
+        return nullptr;
+    }
+    auto rec = std::make_shared<Recording>();
+    rec->file = file;
+    uint32_t endFrames = 0, maxFrame = 0;
+    bool anyFrame = false;
+    auto frameSlot = [&](uint32_t frame) {
+        if (frame >= 2000000) return false;  // over 9 hours at 60 fps: a typo
+        if (rec->events.size() <= frame) rec->events.resize(frame + 1);
+        if (rec->checks.size() <= frame) rec->checks.resize(frame + 1);
+        maxFrame = std::max(maxFrame, frame);
+        anyFrame = true;
+        return true;
+    };
+    char buffer[8192];
+    int lineNumber = 0;
+    while (fgets(buffer, sizeof(buffer), f)) {
+        ++lineNumber;
+        std::string line = buffer;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        char* rest = nullptr;
+        auto fail = [&](const std::string& why) {
+            error = file + " line " + std::to_string(lineNumber) + ": " + why;
+        };
+        if (std::isdigit(static_cast<unsigned char>(line[0]))) {
+            // "<frame> <event> | <event> ..."
+            uint32_t frame = uint32_t(std::strtoul(line.c_str(), &rest, 10));
+            if (!frameSlot(frame)) {
+                fail("frame number too large");
+                break;
+            }
+            std::string events = rest;
+            size_t start = 0;
+            while (start <= events.size()) {
+                size_t bar = events.find('|', start);
+                std::string one = events.substr(start, bar == std::string::npos ? std::string::npos : bar - start);
+                if (one.find_first_not_of(' ') != std::string::npos) {
+                    Event e{};
+                    std::string why;
+                    if (!ParseEvent(one, e, why)) {
+                        fail(why);
+                        break;
+                    }
+                    rec->events[frame].push_back(e);
+                }
+                if (bar == std::string::npos) break;
+                start = bar + 1;
+            }
+            if (!error.empty()) break;
+        } else if (line.rfind("check ", 0) == 0) {
+            uint32_t frame = uint32_t(std::strtoul(line.c_str() + 6, &rest, 10));
+            if (!frameSlot(frame)) continue;
+            Checkpoint& c = rec->checks[frame];
+            c.present = true;
+            float v[6];
+            int32_t yaw, pitch;
+            unsigned hash;
+            if (sscanf_s(rest, "%f %f %f %f %f %f %d %d %X", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &yaw, &pitch,
+                         &hash) == 9) {
+                c.valid = true;
+                std::copy(v, v + 3, c.pos);
+                std::copy(v + 3, v + 6, c.vel);
+                c.yaw = yaw;
+                c.pitch = pitch;
+                c.hash = hash;
+            }
+        } else if (line.rfind("keys ", 0) == 0) {
+            uint32_t frame = uint32_t(std::strtoul(line.c_str() + 5, &rest, 10));
+            std::vector<std::pair<int, short>> set;
+            for (char* p = rest; *p;) {
+                while (*p == ' ') ++p;
+                if (!*p) break;
+                char* end = nullptr;
+                int vk = int(std::strtoul(p, &end, 16));
+                if (*end != ':') break;
+                short state = short(std::strtoul(end + 1, &end, 16));
+                set.emplace_back(vk, state);
+                p = end;
+            }
+            rec->keys.emplace_back(frame, std::move(set));
+        } else if (line.rfind("cursor ", 0) == 0) {
+            uint32_t frame = 0;
+            long x = 0, y = 0;
+            if (sscanf_s(line.c_str() + 7, "%u %ld %ld", &frame, &x, &y) == 3) {
+                rec->cursor.push_back({frame, POINT{x, y}});
+            }
+        } else if (line.rfind("fps ", 0) == 0) {
+            uint32_t frame = 0;
+            float fps = 0.0f;
+            if (sscanf_s(line.c_str() + 4, "%u %f", &frame, &fps) == 2) rec->fpsChanges.emplace_back(frame, fps);
+        } else if (line.rfind("map=", 0) == 0) {
+            rec->map = line.substr(4);
+        } else if (line.rfind("start=", 0) == 0) {
+            int32_t yaw, pitch;
+            rec->hasStart = sscanf_s(line.c_str() + 6, "%f %f %f %d %d", &rec->start[0], &rec->start[1],
+                                     &rec->start[2], &yaw, &pitch) >= 3;
+        } else if (line.rfind("load=", 0) == 0) {
+            rec->hasLoad = sscanf_s(line.c_str() + 5, "%u %X", &rec->loadCalls, &rec->loadHash) == 2;
+        } else if (line.rfind("fps=", 0) == 0) {
+            sscanf_s(line.c_str() + 4, "%f", &rec->fps);
+            if (const char* seed = std::strstr(line.c_str(), "seed=")) rec->seed = uint32_t(std::strtoul(seed + 5, nullptr, 10));
+        } else if (line.rfind("settings=", 0) == 0) {
+            rec->settings = uint32_t(std::strtoul(line.c_str() + 9, nullptr, 16));
+        } else if (line.rfind("end=", 0) == 0) {
+            endFrames = uint32_t(std::strtoul(line.c_str() + 4, nullptr, 10));
+        }
+        // Anything else (tasinputs=, tool=, created=, notes) is skipped.
+    }
+    fclose(f);
+    if (!error.empty()) return nullptr;
+    rec->frames = std::max(endFrames, anyFrame ? maxFrame + 1 : 0u);
+    if (rec->frames == 0) {
+        error = file + ": no frames";
+        return nullptr;
+    }
+    rec->events.resize(rec->frames);
+    rec->checks.resize(rec->frames);
+    // Hand edits may put change lines out of order; the replay walks them in frame order.
+    auto byFrame = [](const auto& a, const auto& b) { return a.first < b.first; };
+    std::stable_sort(rec->keys.begin(), rec->keys.end(), byFrame);
+    std::stable_sort(rec->cursor.begin(), rec->cursor.end(), byFrame);
+    std::stable_sort(rec->fpsChanges.begin(), rec->fpsChanges.end(), byFrame);
+    return rec;
+}
+
+// The recordings list for the panel (newest first: the names start with the date and time).
+std::mutex g_listLock;
+std::vector<std::string> g_list;
+int g_selected = 0;
+
+void ScanRecordings() {
+    std::vector<std::string> names;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW((ReplayDir() + L"\\*.tasinputs").c_str(), &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            std::string name;
+            bool ascii = true;
+            for (const wchar_t* c = found.cFileName; *c; ++c) {
+                if (*c > 127) ascii = false;
+                name.push_back(char(*c));
+            }
+            if (ascii) names.push_back(name);  // our own file names are ASCII; skip others
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+    std::sort(names.rbegin(), names.rend());
+    std::lock_guard lock(g_listLock);
+    std::string current = g_selected >= 0 && g_selected < int(g_list.size()) ? g_list[g_selected] : std::string();
+    g_list = std::move(names);
+    g_selected = 0;
+    for (int i = 0; i < int(g_list.size()); ++i) {
+        if (g_list[i] == current) g_selected = i;
+    }
+}
+
+// =====================================================================================
+// Replaying (game thread, except where noted)
+// =====================================================================================
+
+std::mutex g_pendingLock;
+std::shared_ptr<const Recording> g_pending;  // loaded and armed, waiting for a load
+std::shared_ptr<const Recording> g_playing;  // game thread only
+
+// The parts of the status the panel reads.
+std::mutex g_statusLock;
+ReplayStatus g_status;
+
+// Game thread replay state.
+bool g_replayStarted = false;
+size_t g_keyIndex = 0, g_cursorIndex = 0, g_fpsIndex = 0;  // next change to apply, per track
+short g_replayKeys[256]{};
+bool g_haveCursor = false;
+POINT g_replayCursor{};
+std::set<std::pair<int32_t, int32_t>> g_heldKeys;  // keys the replay has pressed and not released
+std::vector<Event> g_releaseQueue;  // releases for keys still held when a replay ended
+int32_t g_rngDriftFrame = -1, g_desyncFrame = -1;
+
+void SetStatus(const std::function<void(ReplayStatus&)>& change) {
+    std::lock_guard lock(g_statusLock);
+    change(g_status);
+}
+
+// The fps the recording used on a frame (from its "fps" lines, else its header).
+float FpsAt(const Recording& rec, uint32_t frame) {
+    float fps = rec.fps;
+    for (const auto& [from, value] : rec.fpsChanges) {
+        if (from > frame) break;
+        fps = value;
+    }
+    return fps;
+}
+
+void FinishReplay(const char* why) {
+    if (!g_playing) return;
+    uint32_t frames = g_playing->frames;
+    LOG("Replay stopped (%s) at frame %u of %u: %s", why, g_frame, frames,
+        g_desyncFrame >= 0     ? ("player desync from frame " + std::to_string(g_desyncFrame)).c_str()
+        : g_rngDriftFrame >= 0 ? ("in sync (random numbers drift from frame " + std::to_string(g_rngDriftFrame) + ")").c_str()
+                               : "in sync");
+    char toast[128];
+    if (g_desyncFrame >= 0) {
+        snprintf(toast, sizeof(toast), "Replay ended: DESYNC from frame %d", g_desyncFrame);
+    } else {
+        snprintf(toast, sizeof(toast), "Replay ended: in sync (%u frames)", g_frame);
+    }
+    overlay::Toast(toast);
+    // Keys the replay still holds would stay "pressed" in the game: release them next frame.
+    for (const auto& [name, number] : g_heldKeys) {
+        g_releaseQueue.push_back(Event{'K', 0, name, number, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+    }
+    g_heldKeys.clear();
+    g_playing.reset();
+    g_replayStarted = false;
+    SetStatus([&](ReplayStatus& s) { s.finished = true; });
+    determinism::SetFpsOverride(0.0f);
+    determinism::SetForcedForInputs(false);
+    g_mode = Mode::Idle;
+}
+
+void StartReplay() {
+    {
+        std::lock_guard lock(g_pendingLock);
+        g_playing = g_pending;
+        g_pending.reset();
+    }
+    if (!g_playing) {
+        g_mode = Mode::Idle;
+        determinism::SetForcedForInputs(false);
+        return;
+    }
+    const Recording& rec = *g_playing;
+    g_frame = 0;
+    g_replayStarted = false;
+    g_keyIndex = g_cursorIndex = g_fpsIndex = 0;
+    std::memset(g_replayKeys, 0, sizeof(g_replayKeys));
+    g_haveCursor = false;
+    g_heldKeys.clear();
+    g_rngDriftFrame = g_desyncFrame = -1;
+
+    // Is this the same situation the recording started from? Mismatches are warnings: the
+    // checkpoints will show whether it matters.
+    std::string warning;
+    std::string map = game::LevelName();
+    uint32_t loadCalls = 0, loadHash = 0;
+    if (!rec.map.empty() && Lower(rec.map) != Lower(map)) {
+        warning = "recorded in " + rec.map + ", this is " + map;
+    } else if (rec.hasLoad && determinism::LastLoadRng(loadCalls, loadHash) &&
+               (loadCalls != rec.loadCalls || loadHash != rec.loadHash)) {
+        warning = "this load differs from the recording's (a different save?)";
+    } else if (rec.settings && rec.settings != InputSettingsHash()) {
+        warning = "your input settings (binds, sensitivity) changed since the recording";
+    } else if (rec.seed != determinism::Seed()) {
+        warning = "[Research] Seed differs from the recording's";
+    }
+    if (!warning.empty()) LOG("Replay warning: %s", warning.c_str());
+    SetStatus([&](ReplayStatus& s) {
+        s = ReplayStatus{};
+        s.file = rec.file;
+        s.frames = rec.frames;
+        s.warning = warning;
+    });
+    g_mode = Mode::Replaying;
+    LOG("Replay started: %s (%u frames, map %s)", rec.file.c_str(), rec.frames, rec.map.c_str());
+    overlay::Toast("Replaying");
+}
+
+// Compares the game's state at the start of a frame with the recording's checkpoint.
+void CompareCheckpoint(const Checkpoint& c) {
+    if (!c.present) return;
+    game::PlayerSnapshot p = game::ReadPlayer();
+    if (g_rngDriftFrame < 0 && c.valid && determinism::RandHash() != c.hash) {
+        g_rngDriftFrame = int32_t(g_frame);
+        LOG("Replay: random numbers differ from frame %u on (the player may still be in sync)", g_frame);
+    }
+    if (g_desyncFrame >= 0) return;
+    bool same = c.valid == p.valid;
+    float distance = 0.0f;
+    if (same && c.valid) {
+        float dx = p.position.x - c.pos[0], dy = p.position.y - c.pos[1], dz = p.position.z - c.pos[2];
+        distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        // Exact comparison on purpose: a deterministic replay matches to the last bit.
+        same = p.position.x == c.pos[0] && p.position.y == c.pos[1] && p.position.z == c.pos[2] &&
+               p.velocity.x == c.vel[0] && p.velocity.y == c.vel[1] && p.velocity.z == c.vel[2] &&
+               p.view.rotation.yaw == c.yaw && p.view.rotation.pitch == c.pitch;
+    }
+    if (!same) {
+        g_desyncFrame = int32_t(g_frame);
+        LOG("Replay: DESYNC at frame %u: position off by %.3f units (recorded %.3f %.3f %.3f, now %.3f %.3f %.3f), "
+            "view recorded %d %d, now %d %d",
+            g_frame, distance, c.pos[0], c.pos[1], c.pos[2], p.position.x, p.position.y, p.position.z, c.yaw,
+            c.pitch, p.view.rotation.yaw, p.view.rotation.pitch);
+        SetStatus([&](ReplayStatus& s) { s.desyncDistance = distance; });
+    }
+}
+
+void OnFrameReplaying() {
+    if (!g_playing) return;
+    const Recording& rec = *g_playing;
+    if (g_replayStarted) {
+        ++g_frame;
+    } else {
+        g_replayStarted = true;
+    }
+    if (g_frame >= rec.frames) {
+        FinishReplay("finished");
+        return;
+    }
+    CompareCheckpoint(rec.checks[g_frame]);
+    // Bring the keyboard and cursor answers up to this frame.
+    while (g_keyIndex < rec.keys.size() && rec.keys[g_keyIndex].first <= g_frame) {
+        std::memset(g_replayKeys, 0, sizeof(g_replayKeys));
+        for (const auto& [vk, state] : rec.keys[g_keyIndex].second) {
+            if (vk >= 0 && vk < 256) g_replayKeys[vk] = state;
+        }
+        ++g_keyIndex;
+    }
+    while (g_cursorIndex < rec.cursor.size() && rec.cursor[g_cursorIndex].first <= g_frame) {
+        g_replayCursor = rec.cursor[g_cursorIndex].second;
+        g_haveCursor = true;
+        ++g_cursorIndex;
+    }
+    // The fixed step's fps for the *next* frame: the engine picks it before this hook runs.
+    determinism::SetFpsOverride(FpsAt(rec, g_frame + 1));
+    int32_t drift = g_rngDriftFrame, desync = g_desyncFrame;
+    uint32_t frame = g_frame;
+    SetStatus([&](ReplayStatus& s) {
+        s.frame = frame;
+        s.rngDriftFrame = drift;
+        s.desyncFrame = desync;
+    });
+}
+
+}  // namespace
+
+// =====================================================================================
+// Public functions
+// =====================================================================================
+
+Mode GetMode() { return g_mode; }
+bool Busy() { return g_mode != Mode::Idle; }
+
+void ToggleRecord() {
+    Mode expected = Mode::Idle;
+    if (g_mode.compare_exchange_strong(expected, Mode::ArmedRecord)) {
+        // Lock the conditions right away, so the load itself already runs under them.
+        determinism::SetForcedForInputs(true);
+        g_stopRequested = false;
+        LOG("Recording armed: waiting for a load");
+        overlay::Toast("Recording armed: load a save");
+    } else if (expected == Mode::ArmedRecord || expected == Mode::Recording) {
+        g_stopRequested = true;
+    }
+}
+
+void ToggleReplay() { g_replayRequested = true; }
+
+void Stop() {
+    if (g_mode != Mode::Idle) g_stopRequested = true;
+}
+
+std::string LastFile() { return g_lastFileReady ? std::string(g_lastFile) : std::string(); }
+uint32_t RecordedFrames() { return g_framesSoFar; }
+
+std::vector<std::string> Recordings(bool rescan) {
+    if (rescan) ScanRecordings();
+    std::lock_guard lock(g_listLock);
+    return g_list;
+}
+int SelectedRecording() {
+    std::lock_guard lock(g_listLock);
+    return g_selected;
+}
+void SelectRecording(int index) {
+    std::lock_guard lock(g_listLock);
+    if (index >= 0 && index < int(g_list.size())) g_selected = index;
+}
+
+ReplayStatus Status() {
+    std::lock_guard lock(g_statusLock);
+    return g_status;
+}
+
+void Tick() {
+    if (!g_replayRequested.exchange(false)) return;
+    Mode mode = g_mode;
+    if (mode == Mode::ArmedReplay) {
+        // Cancel, unless the game thread started the replay a moment ago.
+        Mode expected = Mode::ArmedReplay;
+        if (g_mode.compare_exchange_strong(expected, Mode::Idle)) {
+            {
+                std::lock_guard lock(g_pendingLock);
+                g_pending.reset();
+            }
+            determinism::SetFpsOverride(0.0f);
+            determinism::SetForcedForInputs(false);
+            LOG("Replay cancelled");
+            overlay::Toast("Replay cancelled");
+        }
+        return;
+    }
+    if (mode == Mode::Replaying) {
+        g_stopRequested = true;
+        return;
+    }
+    if (mode != Mode::Idle) return;  // recording: finish that first
+
+    std::string file;
+    {
+        ScanRecordings();
+        std::lock_guard lock(g_listLock);
+        if (g_selected >= 0 && g_selected < int(g_list.size())) file = g_list[g_selected];
+    }
+    if (file.empty()) {
+        overlay::Toast("No recordings yet");
+        return;
+    }
+    std::string error;
+    std::shared_ptr<Recording> rec = LoadRecording(file, error);
+    if (!rec) {
+        LOG("Replay: %s", error.c_str());
+        overlay::Toast(("Can't replay: " + error).c_str());
+        return;
+    }
+    {
+        std::lock_guard lock(g_pendingLock);
+        g_pending = rec;
+    }
+    Mode expected = Mode::Idle;
+    if (!g_mode.compare_exchange_strong(expected, Mode::ArmedReplay)) return;  // something else started
+    determinism::SetForcedForInputs(true);
+    // The load runs at the recording's fps too, like it did when it was recorded.
+    determinism::SetFpsOverride(rec->fps > 0.0f ? rec->fps : 0.0f);
+    g_stopRequested = false;
+    SetStatus([&](ReplayStatus& s) {
+        s = ReplayStatus{};
+        s.file = rec->file;
+        s.frames = rec->frames;
+    });
+    LOG("Replay armed: %s (%u frames, map %s), waiting for a load", file.c_str(), rec->frames, rec->map.c_str());
+    overlay::Toast("Replay armed: load the save it was recorded from");
+}
+
+void OnLoadStart() {
+    // A recording or replay covers one stretch of play: it ends where the next load begins.
+    if (g_mode == Mode::Recording) {
+        FlushFrame();
+        FinishRecording("a loading screen started");
+    } else if (g_mode == Mode::Replaying) {
+        FinishReplay("a loading screen started");
+    }
+}
+
+void OnLoadEnd() {
+    if (g_stopRequested) return;  // OnFrame handles it
+    if (g_mode == Mode::ArmedRecord) {
+        StartRecording();
+    } else if (g_mode == Mode::ArmedReplay) {
+        Mode expected = Mode::ArmedReplay;
+        if (g_mode.compare_exchange_strong(expected, Mode::Replaying)) StartReplay();
+    }
+}
+
+void OnFrame() {
+    if (g_stopRequested.exchange(false)) {
+        switch (g_mode.load()) {
+            case Mode::Recording:
+                FlushFrame();
+                FinishRecording("stopped");
+                break;
+            case Mode::ArmedRecord:
+                g_mode = Mode::Idle;
+                determinism::SetForcedForInputs(false);
+                LOG("Recording cancelled");
+                overlay::Toast("Recording cancelled");
+                break;
+            case Mode::Replaying: FinishReplay("stopped"); break;
+            default: break;
+        }
+    }
+    if (g_mode == Mode::Recording) OnFrameRecording();
+    if (g_mode == Mode::Replaying) OnFrameReplaying();
+}
+
+void OnClientTick() {
+    // Releases for keys a finished replay left pressed.
+    if (!g_releaseQueue.empty()) {
+        for (const Event& e : g_releaseQueue) input::Inject(e);
+        g_releaseQueue.clear();
+    }
+    if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
+    if (g_frame >= g_playing->events.size()) return;
+    for (const Event& e : g_playing->events[g_frame]) {
+        if (e.kind == 'K') {
+            if (e.event == 0) g_heldKeys.insert({e.name, e.nameNumber});
+            if (e.event == 1) g_heldKeys.erase({e.name, e.nameNumber});
+        }
+        input::Inject(e);
+    }
+}
+
+bool HandleRealEvent(const Event& event) {
+    Mode mode = g_mode;
+    if (mode == Mode::Idle) return true;
+    // While replaying, only the recording speaks: every real event is kept from the game
+    // (TAShonored's own hotkeys still work, they don't go through the game's input).
+    if (mode == Mode::Replaying) return false;
+    // Input during a load always goes through: with bAlwaysAutoStart=false (the default), the
+    // loading screen waits for "press any key" before the level starts, and blocking that key
+    // would hang the game. Frame 0 is after that key press, so it isn't part of a recording.
+    if (event.kind == 'K' && IsOurKey(event.name)) return false;
+    if (mode == Mode::Recording && g_frameRunning) g_events.push_back(event);
+    return true;
+}
+
+void NoteKeyRead(int virtualKey, short result) {
+    if (g_mode != Mode::Recording || virtualKey < 0 || virtualKey > 255 || g_keyRead[virtualKey]) return;
+    g_keyRead[virtualKey] = true;
+    g_keys[virtualKey] = result;
+}
+
+void NoteCursorRead(long x, long y) {
+    if (g_mode != Mode::Recording || g_cursorRead) return;
+    g_cursorRead = true;
+    g_cursor = {x, y};
+}
+
+bool ReplayKeyRead(int virtualKey, short& result) {
+    if (g_mode != Mode::Replaying || !g_replayStarted || virtualKey < 0 || virtualKey > 255) return false;
+    result = g_replayKeys[virtualKey];
+    return true;
+}
+
+bool ReplayCursorRead(long& x, long& y) {
+    if (g_mode != Mode::Replaying || !g_replayStarted || !g_haveCursor) return false;
+    x = g_replayCursor.x;
+    y = g_replayCursor.y;
+    return true;
+}
+
+void Shutdown() { Stop(); }
+
+void FinishAfterUnhook() {
+    if (g_file) {
+        FlushFrame();
+        FinishRecording("TAShonored unloaded");
+    }
+    g_playing.reset();
+    g_mode = Mode::Idle;
+    determinism::SetFpsOverride(0.0f);
+    determinism::SetForcedForInputs(false);
+}
+
+}  // namespace tas::replay

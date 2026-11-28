@@ -5,10 +5,12 @@
 #include "determinism.h"
 #include "game.h"
 #include "hotkeys.h"
+#include "input_hook.h"
 #include "log.h"
 #include "noblind.h"
 #include "overlay.h"
 #include "render_hook.h"
+#include "replay.h"
 #include "savefiles.h"
 #include "settings.h"
 #include "time_control.h"
@@ -45,12 +47,14 @@ DWORD WINAPI MainThread(LPVOID) {
     tas::noblind::Install();  // optional, 1.2 only
     tas::savefiles::Install();  // optional: lets the trail tell resets from save/load tricks
     tas::determinism::Install();  // optional, 1.2 only: fixed time step and RNG research
+    tas::input::Install();        // optional, 1.2 only: the viewport client's input (probe for now)
 
     // This thread handles hotkeys from here on. It's independent of the game's
     // frames, so hotkeys keep working while the game is paused.
     while (!tas::overlay::UnloadRequested()) {
         tas::hotkeys::Poll();
         tas::timectl::Tick();
+        tas::replay::Tick();  // reads a recording that's about to be replayed
         Sleep(5);
     }
 
@@ -63,12 +67,15 @@ DWORD WINAPI MainThread(LPVOID) {
     //    without restarting the game.
     tas::timectl::Shutdown();
     tas::determinism::Shutdown();
+    tas::replay::Shutdown();
     if (!tas::overlay::ShutdownOnRenderThread(2000)) {
         LOG("Render thread didn't respond (game minimized?), skipping overlay teardown");
     }
     MH_DisableHook(MH_ALL_HOOKS);
     tas::render::WaitIdle();
     tas::determinism::WaitIdle();  // also puts the engine back on its normal time step
+    tas::input::WaitIdle();
+    tas::replay::FinishAfterUnhook();  // closes a recording that's still open
     MH_Uninitialize();
     LOG("Unloaded cleanly");
     tas::log::Shutdown();

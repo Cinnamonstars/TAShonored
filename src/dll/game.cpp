@@ -2,8 +2,10 @@
 
 #include <windows.h>
 
+#include <cctype>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #include "log.h"
 
@@ -21,6 +23,8 @@ struct Offsets {
     uint32_t worldPtr;           // -> World (GWorld)
     uint32_t namesArray;         // GNames: TArray<FNameEntry*>
     uint32_t missionStatsBase;   // LiveSplit.Dishonored's start for the stats screen chain
+    uint32_t enginePtr;          // -> GEngine (DishonoredEngine)
+    uint32_t gameViewport;       // GameEngine.GameViewport (GameViewportClient*)
     // Actor / Pawn
     uint32_t location;           // Actor.Location (Vector)
     uint32_t rotation;           // Actor.Rotation (Rotator)
@@ -59,6 +63,8 @@ constexpr Offsets kOffsets12{
     .worldPtr = 0xFB7838,
     .namesArray = 0xFA3624,
     .missionStatsBase = 0xFDEB08,
+    .enginePtr = 0xFB51CC,
+    .gameViewport = 0x48C,
     .location = 0xC4,
     .rotation = 0xD0,
     .physics = 0x104,
@@ -180,6 +186,40 @@ const char* VersionName() {
 }
 
 uint32_t ImageSize() { return g_imageSize; }
+
+std::string NameText(int32_t index) { return g_offsets ? NameFromIndex(index) : std::string(); }
+
+int32_t FindName(const std::string& text) {
+    if (!g_offsets || text.empty()) return -1;
+    // The first lookup reads the whole name table (about 100k names, a fraction of a second) into
+    // a map; a name the map doesn't know yet (added since) makes it read the table again once.
+    // Names are compared without case, like the engine does.
+    static std::mutex lock;
+    static std::unordered_map<std::string, int32_t> byText;
+    static int32_t scannedCount = 0;
+    auto lower = [](std::string s) {
+        for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    std::string key = lower(text);
+    std::lock_guard guard(lock);
+    if (auto found = byText.find(key); found != byText.end()) return found->second;
+    int32_t count = 0;
+    if (!Read(g_base + g_offsets->namesArray + 4, count) || count <= scannedCount) return -1;
+    for (int32_t i = scannedCount; i < count; ++i) {
+        std::string name = NameFromIndex(i);
+        if (!name.empty()) byText.emplace(lower(name), i);  // the first (lowest) index wins
+    }
+    scannedCount = count;
+    auto found = byText.find(key);
+    return found != byText.end() ? found->second : -1;
+}
+
+uintptr_t GameViewportClient() {
+    if (!g_offsets) return 0;
+    uintptr_t engine = ReadPtr(g_base + g_offsets->enginePtr);
+    return engine ? ReadPtr(engine + g_offsets->gameViewport) : 0;
+}
 
 std::string LevelName() {
     if (!g_offsets) return {};

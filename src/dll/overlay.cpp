@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "determinism.h"
 #include "game.h"
@@ -23,6 +24,7 @@
 #include "noblind.h"
 #include "paths.h"
 #include "practice.h"
+#include "replay.h"
 #include "settings.h"
 #include "time_control.h"
 #include "trail.h"
@@ -450,6 +452,11 @@ void DrawDeterminismSection(bool interactive) {
     using hotkeys::Action;
     if (!determinism::Available()) return;
     ImGui::SeparatorText("Determinism (research)");
+    // While inputs are recorded, these controls are locked (greyed out): changing how the game
+    // runs halfway through would make the recording useless.
+    bool locked = determinism::ControlsLocked();
+    if (locked) ImGui::TextDisabled("Locked while recording: fixed step, lockstep and reseed stay on");
+    ImGui::BeginDisabled(locked);
 
     bool fixed = determinism::FixedStepOn();
     if (ImGui::Checkbox(("Fixed time step" + KeyHint(Action::ToggleFixedStep) + "##fixed").c_str(), &fixed)) {
@@ -471,7 +478,13 @@ void DrawDeterminismSection(bool interactive) {
         ImGui::EndCombo();
     }
     ImGui::SameLine();
-    ImGui::Text("engine frame %.3f ms", determinism::LastDeltaMs());
+    bool followCap = determinism::FollowCap();
+    if (ImGui::Checkbox("Follow fps cap", &followCap)) determinism::ToggleFollowCap();
+    ImGui::Text("Engine frame %.3f ms   fixed step uses %.0f fps%s", determinism::LastDeltaMs(),
+                determinism::EffectiveFps(),
+                determinism::FollowCap() && determinism::EffectiveFps() != determinism::FixedStepFps()
+                    ? " (your fps cap)"
+                    : "");
     bool lockstep = determinism::LockstepClock();
     if (ImGui::Checkbox("Lockstep clock (game thread)", &lockstep)) determinism::ToggleLockstepClock();
     ImGui::SameLine();
@@ -491,6 +504,7 @@ void DrawDeterminismSection(bool interactive) {
     if (ImGui::Checkbox("Reseed each load (start + end), trace after", &onLoad)) determinism::ToggleReseedOnLoad();
     ImGui::SameLine();
     if (ImGui::Button(("Now" + KeyHint(Action::ReseedTrace) + "##reseed").c_str())) determinism::ReseedAndTrace();
+    ImGui::EndDisabled();
     if (determinism::Tracing()) {
         ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Tracing %.1f / %.0f s (seed %u): hands off",
                            determinism::TraceSeconds(), determinism::TraceLength(), rng.seed);
@@ -499,10 +513,107 @@ void DrawDeterminismSection(bool interactive) {
     }
 }
 
+// The last replay's result, in colour: green in sync, yellow random numbers drifting, red desync.
+void DrawReplayResult(const replay::ReplayStatus& s) {
+    if (s.desyncFrame >= 0) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "DESYNC from frame %d (player %.1f units off)",
+                           s.desyncFrame, s.desyncDistance);
+    } else if (s.rngDriftFrame >= 0) {
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                           "Player in sync; random numbers differ from frame %d", s.rngDriftFrame);
+    } else {
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "In sync");
+    }
+    if (!s.warning.empty()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Note: %s", s.warning.c_str());
+}
+
+// Input recording and replay (milestone 5): arm, load a save, play (or watch), stop. The files
+// are plain text in %LOCALAPPDATA%\TAShonored\replays and can be edited in any text editor.
+void DrawInputSection(bool interactive) {
+    using hotkeys::Action;
+    if (!determinism::Available()) return;
+    ImGui::SeparatorText("Input recording");
+    std::string last = replay::LastFile();
+    switch (replay::GetMode()) {
+        case replay::Mode::Idle: {
+            if (ImGui::Button(("Record from the next load" + KeyHint(Action::RecordInputs) + "##rec").c_str())) {
+                replay::ToggleRecord();
+            }
+            // The recording to replay: newest first; the folder is read again when the list opens.
+            std::vector<std::string> files = replay::Recordings(false);
+            int selected = replay::SelectedRecording();
+            const char* preview = selected < int(files.size()) ? files[selected].c_str() : "no recordings yet";
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("Replay ");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0f);
+            if (ImGui::BeginCombo("##recordings", preview)) {
+                if (!interactive) ImGui::CloseCurrentPopup();
+                if (ImGui::IsWindowAppearing()) files = replay::Recordings(true);
+                for (int i = 0; i < int(files.size()); ++i) {
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(files[i].c_str(), i == selected)) replay::SelectRecording(i);
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(("Replay from the next load" + KeyHint(Action::ReplayInputs) + "##play").c_str())) {
+                replay::ToggleReplay();
+            }
+            replay::ReplayStatus s = replay::Status();
+            if (s.finished) {
+                ImGui::TextDisabled("Last replay: %s, %u of %u frames", s.file.c_str(), s.frame + 1, s.frames);
+                DrawReplayResult(s);
+            } else if (!last.empty()) {
+                ImGui::TextDisabled("Last recording: replays\\%s (%u frames)", last.c_str(), replay::RecordedFrames());
+            }
+            break;
+        }
+        case replay::Mode::ArmedReplay: {
+            replay::ReplayStatus s = replay::Status();
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Replay armed: load the save %s was recorded from",
+                               s.file.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel##play")) replay::ToggleReplay();
+            break;
+        }
+        case replay::Mode::Replaying: {
+            replay::ReplayStatus s = replay::Status();
+            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "REPLAYING frame %u of %u", s.frame, s.frames);
+            ImGui::SameLine();
+            if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##playstop").c_str())) replay::Stop();
+            DrawReplayResult(s);
+            ImGui::TextDisabled("Your keyboard and mouse don't reach the game while it plays");
+            break;
+        }
+        case replay::Mode::ArmedRecord:
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Armed: load a save, recording starts when it's loaded");
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel##rec")) replay::ToggleRecord();
+            break;
+        case replay::Mode::Recording: {
+            uint32_t frames = replay::RecordedFrames();
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "RECORDING frame %u (%.1f s)", frames,
+                               frames / std::max(1.0f, determinism::EffectiveFps()));
+            ImGui::SameLine();
+            if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##recstop").c_str())) replay::Stop();
+            ImGui::TextDisabled("replays\\%s, ends by itself at the next loading screen", last.c_str());
+            break;
+        }
+    }
+}
+
 // Always visible, even with the panel hidden, so footage recorded with the tool
 // loaded can never be mistaken for a legitimate run.
 void DrawWatermark() {
-    const char* text = "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL";
+    // While recording (or armed) the watermark says so, even with the panel hidden.
+    replay::Mode mode = replay::GetMode();
+    const char* text = mode == replay::Mode::Recording     ? "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL - REC"
+                       : mode == replay::Mode::ArmedRecord ? "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL - REC ARMED"
+                       : mode == replay::Mode::Replaying   ? "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL - REPLAY"
+                       : mode == replay::Mode::ArmedReplay ? "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL - REPLAY ARMED"
+                                                           : "TAShonored " TASHONORED_VERSION " - PRACTICE TOOL";
     ImDrawList* draw = ImGui::GetForegroundDrawList();
     ImVec2 size = ImGui::CalcTextSize(text);
     ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -588,6 +699,7 @@ void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
             }
             DrawPracticeSection(interactive);
             DrawDeterminismSection(interactive);
+            DrawInputSection(interactive);
         }
         ImGui::Separator();
         using hotkeys::Action;
@@ -699,6 +811,9 @@ void OnAfterReset(bool succeeded) {
 HWND GameWindow() { return g_window; }
 
 void TogglePanel() { g_panelVisible = !g_panelVisible; }
+
+bool InteractModeOn() { return g_layoutMode; }
+int ClickButtonVk() { return g_click.vk; }
 
 void ToggleLayoutMode() {
     g_layoutMode = !g_layoutMode;

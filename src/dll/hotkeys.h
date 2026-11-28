@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 
 // All hotkeys. They're polled from the DLL's own thread every few milliseconds, which
 // doesn't depend on the game drawing frames, so they keep working while the game is paused.
@@ -25,6 +26,9 @@ enum class Action {
     RestartAttempt,
     ToggleFixedStep,  // research: the engine's fixed time step
     ReseedTrace,      // research: reseed the random numbers and start a trace
+    RecordInputs,     // arm a recording (starts at the next load) / cancel / stop
+    ReplayInputs,     // arm a replay of the selected recording (starts at the next load) / cancel / stop
+    StopInputs,       // stop recording
     Unload,         // Ctrl+End
     Count
 };
@@ -32,5 +36,6 @@ enum class Action {
 void LoadSettings();               // call once at startup
 void Poll();
 const char* Label(Action action);  // the key as written in settings.ini, e.g. "Ctrl+End"; "" if none
+std::vector<int> BoundVirtualKeys();  // every key TAShonored uses (without modifiers)
 
 }  // namespace tas::hotkeys

@@ -17,6 +17,8 @@ bool Install();    // after MH_Initialize; false if this exe isn't supported
 void Shutdown();   // on unload, before the hooks are disabled: back to the normal time step
 void WaitIdle();   // on unload, after the hooks are disabled
 bool Available();
+uint32_t GameThreadId();    // 0 until the first engine frame after loading
+uint32_t FrameCounter();    // engine frames since TAShonored was loaded (bumped at each frame's start)
 
 // --- Fixed time step ---
 bool FixedStepOn();         // ours, or forced by -BENCHMARK on the command line
@@ -28,6 +30,11 @@ bool LaunchedWithBenchmark();
 // step between frames, so code that times itself with the real clock does the same work every run.
 bool LockstepClock();
 void ToggleLockstepClock();
+// The fixed step's fps follows the engine's fps cap (your "set Engine MaxSmoothedFrameRate" binds)
+// while the cap is on; otherwise it's FixedStepFps(). EffectiveFps() is what it uses right now.
+bool FollowCap();
+void ToggleFollowCap();
+float EffectiveFps();
 double LastDeltaMs();       // the engine's last frame length (GDeltaTime), game time
 
 // --- Random numbers ---
@@ -44,10 +51,19 @@ bool ReseedOnLoad();        // reseed when a load starts and when it ends, then 
 void ToggleReseedOnLoad();
 void ReseedAndTrace();      // now (at the start of the next frame)
 
+// --- For input recording and replay (replay.cpp) ---
+// Locks fixed step, lockstep and reseed-on-load on (the panel can't change them) while true.
+void SetForcedForInputs(bool on);
+bool ControlsLocked();
+void SetFpsOverride(float fps);  // a replay's fps for the coming frames (0 = back to normal)
+uint32_t Seed();                 // what reseeding uses ([Research] Seed)
+uint32_t RandHash();  // hash of every game-thread rand() result since the last reseed
+bool LastLoadRng(uint32_t& calls, uint32_t& hash);  // the last load's random numbers (false if unknown)
+
 // --- Trace ---
 bool Tracing();
 float TraceSeconds();       // game seconds traced so far
 float TraceLength();        // [Research] TraceSeconds
-std::string LastTraceFile();  // file name only, in %LOCALAPPDATA%\TAShonored\traces\
+std::string LastTraceFile();  // file name only (the folder is %LOCALAPPDATA%\TAShonored\traces)
 
 }  // namespace tas::determinism
