@@ -534,6 +534,43 @@ void DrawTakeOverAtEnd() {
     if (ImGui::Checkbox("Take over at the end##takeoverend", &atEnd)) replay::ToggleTakeOverAtEnd();
 }
 
+// The Rewind button: replays the recording from its save up to a few seconds back and pauses.
+void DrawRewindButton(const char* what) {
+    char label[96];
+    snprintf(label, sizeof(label), "Rewind %s%.1f s", what, replay::RewindSeconds());
+    if (ImGui::Button((label + KeyHint(hotkeys::Action::Rewind) + "##rewind").c_str())) replay::Rewind();
+}
+
+// "Pause at frame": the next replay fast-forwards to that frame and pauses there. The panel only
+// gets the mouse, so the frame is set with a slider over the recording's length plus +-1/10 buttons.
+void DrawPauseAt(const std::string& file) {
+    bool on = replay::PauseAtOn();
+    if (ImGui::Checkbox("Fast-forward to frame##pauseat", &on)) replay::SetPauseAtOn(on);
+    if (!on) return;
+    int frames = file.empty() ? 0 : int(replay::FramesIn(file));
+    int frame = replay::PauseAtFrame();
+    if (frames > 0) frame = std::min(frame, frames - 1);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
+    if (frames > 0) {
+        ImGui::SliderInt("##pauseatframe", &frame, 0, frames - 1);
+    } else {
+        ImGui::DragInt("##pauseatframe", &frame, 1.0f, 0, 2000000);  // length unknown
+    }
+    for (int step : {-10, -1, 1, 10}) {
+        ImGui::SameLine();
+        ImGui::PushID(step);
+        if (ImGui::SmallButton(step > 0 ? ("+" + std::to_string(step)).c_str() : std::to_string(step).c_str())) {
+            frame += step;
+        }
+        ImGui::PopID();
+    }
+    if (frames > 0) frame = std::min(frame, frames - 1);
+    replay::SetPauseAtFrame(frame);
+    ImGui::SameLine();
+    ImGui::TextDisabled("then pause");
+}
+
 // Input recording and replay (milestone 5): arm, load a save, play (or watch), stop. The files
 // are plain text in %LOCALAPPDATA%\TAShonored\replays and can be edited in any text editor.
 void DrawInputSection(bool interactive) {
@@ -568,7 +605,9 @@ void DrawInputSection(bool interactive) {
             if (ImGui::Button(("Replay from the next load" + KeyHint(Action::ReplayInputs) + "##play").c_str())) {
                 replay::ToggleReplay();
             }
+            DrawPauseAt(selected < int(files.size()) ? files[selected] : std::string());
             DrawTakeOverAtEnd();
+            if (!last.empty()) DrawRewindButton("the last recording ");
             replay::ReplayStatus s = replay::Status();
             if (s.finished) {
                 ImGui::TextDisabled("Last replay: %s, %u of %u frames", s.file.c_str(), s.frame + 1, s.frames);
@@ -588,6 +627,7 @@ void DrawInputSection(bool interactive) {
                                s.file.c_str());
             ImGui::SameLine();
             if (ImGui::Button("Cancel##play")) replay::ToggleReplay();
+            if (s.pauseAt >= 0) ImGui::TextDisabled("It fast-forwards to frame %d and pauses there", s.pauseAt);
             DrawTakeOverAtEnd();
             break;
         }
@@ -602,8 +642,12 @@ void DrawInputSection(bool interactive) {
             } else if (ImGui::Button(("Take over" + KeyHint(Action::TakeOver) + "##takeover").c_str())) {
                 replay::TakeOver();
             }
+            if (s.pauseAt >= 0) {
+                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "FAST-FORWARD to frame %d, then pause", s.pauseAt);
+            }
             DrawReplayResult(s);
             DrawTakeOverAtEnd();
+            DrawRewindButton("");
             ImGui::TextDisabled("Your keyboard and mouse don't reach the game while it plays");
             ImGui::TextDisabled("Take over: hold the keys you want, then take over (paused: it starts when you step)");
             break;
@@ -619,6 +663,8 @@ void DrawInputSection(bool interactive) {
                                frames / std::max(1.0f, determinism::EffectiveFps()));
             ImGui::SameLine();
             if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##recstop").c_str())) replay::Stop();
+            ImGui::SameLine();
+            DrawRewindButton("");
             ImGui::TextDisabled("replays\\%s, ends by itself at the next loading screen", last.c_str());
             if (replay::ReplayStatus s = replay::Status(); s.takeOverFrame >= 0) {
                 ImGui::TextDisabled("Branch of %s: replayed up to frame %d, your own input from there",

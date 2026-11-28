@@ -21,6 +21,7 @@ void SpeedUp();       // next faster preset (max 100%)
 void SpeedDown();     // next slower preset
 void ResetSpeed();    // back to 100%
 void TogglePause();
+void Pause();         // pause (no change if already paused); any thread
 void StepFrame();     // while paused: run exactly one more frame
 
 void OnPresent();     // render thread, after each frame is shown: applies pause / ends a step
@@ -35,5 +36,11 @@ void SetFixedMode(bool on);
 // stands still during the frame and moves exactly fixedDelta between frames (see the .cpp).
 void OnFixedFrame(double fixedDelta, bool lockstepClock);
 bool LockstepActive();
+// Fast-forward (fixed mode only): frames start as soon as the previous one is done, without
+// pacing. Only replay.cpp turns it on: for a replay up to its pause frame, and for a rewind's
+// quickload fade-out (at most 10 s, until the loading screen), so live play can't be sped up.
+// The game's own clock still moves one fixed step per frame.
+void SetFastForward(bool on);
+bool FastForward();
 
 }  // namespace tas::timectl

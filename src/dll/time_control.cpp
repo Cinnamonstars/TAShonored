@@ -181,6 +181,7 @@ double g_stateChangedAt = 0.0;  // real seconds
 // works on the next one, so OnPresent could swallow a step meant for the next frame.
 std::atomic<bool> g_fixedMode{false};
 double g_nextFixedFrame = 0.0;  // real time the next fixed-step frame may start (game thread only)
+std::atomic<bool> g_fastForward{false};  // SetFastForward: no pacing between fixed-step frames
 
 void SetState(State s) {
     g_state = s;
@@ -222,6 +223,7 @@ bool Install() {
 
 void Shutdown() {
     std::lock_guard lock(g_control);
+    g_fastForward = false;
     g_lockstepActive = false;
     SetState(State::Running);
     ApplyClockSpeed(1.0);
@@ -254,6 +256,13 @@ void TogglePause() {
         ApplyClockSpeed(Speed());
         LOG("Resume");
     }
+}
+
+void Pause() {
+    std::lock_guard lock(g_control);
+    if (g_state != State::Running) return;
+    SetState(State::PausePending);
+    LOG("Pause");
 }
 
 void StepFrame() {
@@ -292,6 +301,11 @@ void SetFixedMode(bool on) {
     if (!on) g_lockstepActive = false;
 }
 
+void SetFastForward(bool on) {
+    if (g_fastForward.exchange(on) != on) LOG("Fast-forward %s", on ? "on" : "off");
+}
+bool FastForward() { return g_fastForward; }
+
 bool LockstepActive() { return g_lockstepActive; }
 
 void OnFixedFrame(double fixedDelta, bool lockstepClock) {
@@ -323,7 +337,8 @@ void OnFixedFrame(double fixedDelta, bool lockstepClock) {
     // 2. Pacing: one frame every fixedDelta / speed real seconds.
     double now = RealSeconds();
     // After a pause, a load or an alt-tab we're far behind: start over instead of catching up.
-    if (held || g_nextFixedFrame == 0.0 || now - g_nextFixedFrame > 0.1) g_nextFixedFrame = now;
+    // Fast-forward starts every frame right away.
+    if (held || g_nextFixedFrame == 0.0 || now - g_nextFixedFrame > 0.1 || g_fastForward) g_nextFixedFrame = now;
     while (now < g_nextFixedFrame) {
         if (g_nextFixedFrame - now > 0.002) {
             Sleep(1);  // coarse wait (about 1 ms, the game sets timeBeginPeriod)

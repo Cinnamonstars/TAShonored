@@ -30,6 +30,7 @@ enum class Action {
     ReplayInputs,     // arm a replay of the selected recording (starts at the next load) / cancel / stop
     StopInputs,       // stop recording
     TakeOver,         // during a replay: stop replaying and keep recording your own input from the next frame
+    Rewind,           // replay the recording up to a few seconds before now (quickloads for you), then pause
     Unload,        // Ctrl+End
     Count
 };

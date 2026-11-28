@@ -65,7 +65,7 @@ constexpr ActionInfo kActions[] = {
     {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
     {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"ToggleFixedStep", L""},
     {L"ReseedTrace", L""},           {L"RecordInputs", L""},          {L"ReplayInputs", L""},
-    {L"StopInputs", L""},            {L"TakeOver", L""},
+    {L"StopInputs", L""},            {L"TakeOver", L""},            {L"Rewind", L""},
     {L"Unload", L"Ctrl+End"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
@@ -170,9 +170,21 @@ void Poll() {
     bool ctrl = IsKeyDown(VK_CONTROL), shift = IsKeyDown(VK_SHIFT), alt = IsKeyDown(VK_MENU);
     double now = timectl::RealSeconds();
 
+    // A binding needs the modifiers it names; other held modifiers don't matter, since Shift and
+    // Ctrl are also game keys (sprint, block). Only when two bindings share a key (End and Ctrl+End)
+    // does the one naming more of the held modifiers win.
+    auto matches = [&](const Binding& b) {
+        return b.vk && (!b.ctrl || ctrl) && (!b.shift || shift) && (!b.alt || alt);
+    };
+    auto modifierCount = [](const Binding& b) { return int(b.ctrl) + int(b.shift) + int(b.alt); };
+
     for (size_t i = 0; i < size_t(Action::Count); ++i) {
         const Binding& b = g_bindings[i];
-        bool down = focused && b.vk && IsKeyDown(b.vk) && b.ctrl == ctrl && b.shift == shift && b.alt == alt;
+        bool down = focused && matches(b) && IsKeyDown(b.vk);
+        for (size_t j = 0; down && j < size_t(Action::Count); ++j) {
+            const Binding& other = g_bindings[j];
+            if (j != i && other.vk == b.vk && matches(other) && modifierCount(other) > modifierCount(b)) down = false;
+        }
         auto action = Action(i);
         bool fire = action == Action::Step ? g_states[i].PressedOrRepeat(down, now, 0.4, 0.08)  // ~12 frames/s
                                            : g_states[i].Pressed(down);
@@ -208,6 +220,7 @@ void Poll() {
             case Action::ReplayInputs: replay::ToggleReplay(); break;
             case Action::StopInputs: replay::Stop(); break;
             case Action::TakeOver: replay::TakeOver(); break;
+            case Action::Rewind: replay::Rewind(); break;
             case Action::Unload: overlay::RequestUnload(); break;
             default: break;
         }

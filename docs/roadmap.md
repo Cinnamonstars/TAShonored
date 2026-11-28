@@ -15,7 +15,7 @@ feature works is in `devlog.md`.
 | Path trail plus a ghost of your previous attempt | Medium | In testing (milestone 4) |
 | Input recording | Medium | In testing (milestone 5) |
 | Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): exact within one map from a save load, plus take over. Rare RNG drift |
-| Full world rewind | Not realistic as in emulators | Not started (replay + take over is the realistic version) |
+| Full world rewind | Not realistic as in emulators | Done the realistic way (milestone 5): quickload, fast-forward the replay, pause, take over |
 | Input editing (frame-by-frame editor) | After replay works | Not started |
 
 **Change from the plan:** slowdown was meant to use the engine's time dilation (what Bend Time
@@ -38,7 +38,8 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
    section 9): recordings from a save load replay exactly, and a replay can be taken over at any
    frame. The NPC face-job wobble still drifts the random numbers in some runs; once it changed
    the camera by one unit.*
-5. **If step 4 works:** rewind and the input editor. *Next.*
+5. **If step 4 works:** rewind and the input editor. *Rewind done (devlog section 10); the input
+   editor is next.*
 
 ## Notes for the open features
 
@@ -54,7 +55,9 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 - **Rewind:** the game has too much state for emulator-style rewind. Realistic versions: rewind
   just the player (position save/load already does this), or rewind by loading a save and
   replaying inputs to an earlier frame, which is how PC TAS tools work. Replay plus take over
-  already does this by hand. Next: replay at full speed up to a chosen frame and pause there.
+  already does this by hand, and Rewind puts it on one key (devlog section 10). Fast-forward is
+  limited by drawing (about 1.2-1.5x at 250 fps). Skipping drawing would likely desync, since
+  what's on screen affects animation; time dilation (LiveSplit's cutscene speed-up) certainly does.
 - **Input editor:** only after replay works.
 
 ## Open checks and research leads

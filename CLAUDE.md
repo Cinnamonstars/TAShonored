@@ -33,8 +33,9 @@ live in `CLAUDE.local.md` (not committed).
   until the next Present. `RealSeconds()` uses the trampoline. Overlay FPS shows game and real fps.
 - `src/dll/hotkeys.cpp`: all hotkeys, polled every 5 ms on the DLL's main thread (works while
   paused) and only while the game window is focused. They are configurable in
-  `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; modifiers must match
-  exactly; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
+  `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; a binding's modifiers
+  must be held, extra ones are ignored (Shift = sprint), and when two bindings share a key the
+  one naming more held modifiers wins; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
   speed, Home 100%, End pause, Delete step (hold = repeat), F7/F8 save/load position, Ctrl+End
   unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice),
   RestartAttempt, ToggleFixedStep, ReseedTrace, RecordInputs, ReplayInputs, StopInputs and
@@ -121,6 +122,17 @@ live in `CLAUDE.local.md` (not committed).
     the physical keys and queues the Released/Pressed events (they're recorded after a take over).
     A real Pressed within 5 frames of a synthetic one is dropped.
   - TAShonored's own hotkeys never reach the game while armed or recording.
+  - **Rewind** (hotkey thread, `TickRewind`): stop, wait for idle, re-parse the file, arm it with a
+    pause frame [Replay] RewindSeconds of game time back (per-frame fps from the file), and inject
+    a key event *named* `GBA_QuickLoad`. Replays with a pause frame (also the panel's "Fast-forward
+    to frame") run `timectl::SetFastForward` until it, then `timectl::Pause`. Fast-forward also
+    covers the quickload fade-out, until OnLoadStart or at most 10 s. Lines in .tasinputs can be
+    any length (a frame after a pause had 11,593 chars of mouse-wheel events).
+- `time_control.cpp` fast-forward: no pacing between fixed-step frames. Only replay.cpp uses it;
+  live play must never be sped up. It's limited by drawing (~1.2-1.5x at 250 fps). Skipping drawing
+  or time dilation would desync.
+- While paused in fixed-step mode the game thread is held, so nothing is drawn and the overlay
+  (drawn in Present) can't be clicked; hotkeys still work.
 - `src/dll/game.cpp`: version detection by SizeOfImage; per-version offsets; SEH-guarded reads.
 - `tools/UpkDump` (C#): unpacks LZO-compressed UE3 packages and decompiles UnrealScript (UELib).
 - `tools/probe` (Python): external read-only probes. They find GNames/GObjects, work out the object
@@ -174,6 +186,10 @@ live in `CLAUDE.local.md` (not committed).
   ~100-key scan that releases keys no longer down) and GetCursorPos x3. The loading screen waits
   for "press any key" (bAlwaysAutoStart=false), so input during a load must pass.
 - Fps cap: GameEngine bSmoothFrameRate +0x2B8 mask 0x200, MaxSmoothedFrameRate +0x4A8 (float).
+- Key binds: your binds come from the profile (OnlineProfileSettings PSI_GBA_*); DishonoredInput.ini
+  only has the defaults. A key runs a `GBA_*` alias, and BaseBindings maps that to the real command
+  (GBA_QuickLoad = `Dis_Load 13`, a native exec function on DishonoredEngine). Input looks event
+  names up in the same binding list, so an event named GBA_QuickLoad quickloads.
 - Mana regen (measured, matches tweak data): each cast sets countdown = 3 s and queues 20 regen.
   At 0 the game adds +1 every 0.1 s until the queue is empty, so the last cast decides. Blink costs 20.
 

@@ -51,6 +51,18 @@ bool Busy();  // not idle: position load (F8) and the research controls are lock
 void ToggleRecord();  // idle -> armed, armed -> idle, recording -> stop
 void ToggleReplay();  // idle -> armed with the selected recording, armed -> idle, replaying -> stop
 void Stop();
+// Rewind: stops the recording (or replay) and replays it from its save, fast-forwarding up to
+// RewindSeconds() of game time before where you were, and pauses there, ready to take over. It
+// makes the game quickload itself ([Replay] RewindSeconds, default 2). From idle it
+// rewinds the last recording from its end.
+void Rewind();
+float RewindSeconds();
+// A replay started from the panel can also fast-forward to a frame and pause there.
+bool PauseAtOn();
+void SetPauseAtOn(bool on);
+int32_t PauseAtFrame();
+void SetPauseAtFrame(int32_t frame);
+uint32_t FramesIn(const std::string& file);  // a recording's length (from its end line; 0 if unknown)
 void TakeOver();          // replaying -> recording from the next frame (with your own input)
 bool TakeOverPending();   // asked for, waiting for the next frame (e.g. while paused)
 bool TakeOverAtEnd();     // a replay that reaches its last frame takes over by itself
@@ -71,6 +83,7 @@ struct ReplayStatus {
     std::string warning;              // e.g. a different map or save than the recording's
     bool finished = false;            // the last replay ran to its end
     int32_t takeOverFrame = -1;       // taken over: the first frame of your own input (-1 = not)
+    int32_t pauseAt = -1;             // fast-forwarding to this frame, then pausing (-1 = no)
 };
 ReplayStatus Status();
 

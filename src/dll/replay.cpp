@@ -29,6 +29,7 @@
 #include "overlay.h"
 #include "paths.h"
 #include "settings.h"
+#include "time_control.h"
 
 namespace tas::replay {
 namespace {
@@ -147,15 +148,18 @@ bool IsOurKey(int32_t nameIndex) {
     return ours;
 }
 
-// A hash of the game's input settings file (key binds, mouse sensitivity, invert, smoothing):
-// a replay only does the same thing with the same settings.
-uint32_t InputSettingsHash() {
+// The game's input settings file (key binds, mouse sensitivity, invert, smoothing).
+std::wstring InputIniPath() {
     wchar_t documents[MAX_PATH];
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, documents))) return 0;
-    std::wstring path =
-        std::wstring(documents) + L"\\My Games\\Dishonored\\DishonoredGame\\Config\\DishonoredInput.ini";
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, documents))) return {};
+    return std::wstring(documents) + L"\\My Games\\Dishonored\\DishonoredGame\\Config\\DishonoredInput.ini";
+}
+
+// A hash of the input settings file: a replay only does the same thing with the same settings.
+uint32_t InputSettingsHash() {
     FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb") || !f) return 0;
+    std::wstring path = InputIniPath();
+    if (path.empty() || _wfopen_s(&f, path.c_str(), L"rb") || !f) return 0;
     uint32_t hash = kFnvOffset;
     int c;
     while ((c = fgetc(f)) != EOF) hash = (hash ^ uint32_t(c)) * kFnvPrime;
@@ -543,11 +547,17 @@ std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& e
         anyFrame = true;
         return true;
     };
+    // Lines can be long: a frame after a pause gets everything that piled up meanwhile (one
+    // had over a thousand mouse-wheel events), so a line is read in as many pieces as it takes.
     char buffer[8192];
     int lineNumber = 0;
+    std::string pending;
     while (fgets(buffer, sizeof(buffer), f)) {
+        pending += buffer;
+        if (pending.back() != '\n' && !feof(f)) continue;  // the rest of this line comes next
         ++lineNumber;
-        std::string line = buffer;
+        std::string line;
+        line.swap(pending);  // `pending` starts empty for the next line
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         char* rest = nullptr;
@@ -729,6 +739,24 @@ std::vector<Event> g_inputQueue;
 std::map<std::pair<int32_t, int32_t>, uint32_t> g_syntheticPresses;
 constexpr uint32_t kDuplicatePressFrames = 5;
 
+// Fast-forward to a frame, then pause (a rewind, or the panel's "pause at frame").
+std::atomic<int32_t> g_pendingPauseAt{-1};  // for the armed replay; StartReplay takes it
+int32_t g_pauseAt = -1;                     // game thread: the running replay's target (-1 = none)
+double g_fastForwardStart = 0.0;            // real time the fast-forward started, for the log
+std::atomic<bool> g_pauseAtOn{false};       // the panel's checkbox and frame
+std::atomic<int32_t> g_pauseAtFrame{0};
+// The quickload "key" (the FName GBA_QuickLoad) to send at the next UWindowsClient::Tick (-1 = none).
+std::atomic<int32_t> g_quickloadKey{-1};
+
+// Rewind (hotkey thread): it first has to wait until the game thread has stopped the recording.
+std::atomic<bool> g_rewindRequested{false};
+std::atomic<float> g_rewindSeconds{2.0f};  // [Replay] RewindSeconds
+bool g_rewindWaiting = false;
+std::string g_rewindFile;
+int64_t g_rewindFrom = -1;  // the frame to go back from (-1 = the recording's end)
+double g_rewindAskedAt = 0.0;
+double g_rewindLoadDeadline = 0.0;  // fast-forward until the quickload's loading screen, at most until then
+
 // The fps the recording used on a frame (from its "fps" lines, else its header).
 float FpsAt(const Recording& rec, uint32_t frame) {
     float fps = rec.fps;
@@ -737,6 +765,38 @@ float FpsAt(const Recording& rec, uint32_t frame) {
         fps = value;
     }
     return fps;
+}
+
+// The frame `seconds` of game time before frame `from` (frames can differ in length: fps binds).
+uint32_t FramesBack(const Recording& rec, uint32_t from, float seconds) {
+    double back = 0.0;
+    uint32_t frame = from;
+    while (frame > 0 && back < seconds) {
+        float fps = FpsAt(rec, frame);
+        back += 1.0 / (fps > 0.0f ? fps : 60.0f);
+        --frame;
+    }
+    return frame;
+}
+
+// Turns fast-forward off, whether or not the replay got to its target.
+void StopFastForward() {
+    if (g_pauseAt >= 0 || timectl::FastForward()) timectl::SetFastForward(false);
+    g_pauseAt = -1;
+    SetStatus([](ReplayStatus& s) { s.pauseAt = -1; });
+}
+
+// The replay got to the frame it was fast-forwarding to: pause there (at the start of the next
+// frame, so this one is the frame the panel shows and a take over starts right after it).
+void ReachedPauseAt() {
+    double took = timectl::RealSeconds() - g_fastForwardStart;
+    StopFastForward();
+    timectl::Pause();
+    LOG("Fast-forward reached frame %u in %.1f s (%.0f frames per second); paused", g_frame, took,
+        (g_frame + 1) / std::max(took, 0.001));
+    char toast[96];
+    snprintf(toast, sizeof(toast), "Paused at frame %u: take over, step or watch", g_frame);
+    overlay::Toast(toast);
 }
 
 // When a replay hands control back (it ended, or you took over), the game still holds the keys
@@ -810,6 +870,7 @@ void FinishReplay(const char* why) {
     overlay::Toast(toast);
     CloseOutput(false, why);  // no take over: the replay's own recording isn't needed
     ReconcileHeldKeys(*rec, "the replay ended");
+    StopFastForward();
     g_playing.reset();
     g_replayStarted = false;
     g_takeOverRequested = false;
@@ -856,11 +917,20 @@ void StartReplay() {
         warning = "[Research] Seed differs from the recording's";
     }
     if (!warning.empty()) LOG("Replay warning: %s", warning.c_str());
+    // Fast-forward to a frame (a rewind, or the panel's "pause at frame")?
+    g_pauseAt = std::min(g_pendingPauseAt.exchange(-1), int32_t(rec.frames) - 1);
+    if (g_pauseAt >= 0) {
+        timectl::SetFastForward(true);
+        g_fastForwardStart = timectl::RealSeconds();
+        LOG("Replay: fast-forwarding to frame %d", g_pauseAt);
+    }
+    int32_t pauseAt = g_pauseAt;
     SetStatus([&](ReplayStatus& s) {
         s = ReplayStatus{};
         s.file = rec.file;
         s.frames = rec.frames;
         s.warning = warning;
+        s.pauseAt = pauseAt;
     });
 
     // The replay's own recording (see replay.h): only kept if you take over.
@@ -933,6 +1003,7 @@ bool TakeOverNow(const Recording& rec, bool atEnd) {
             g_desyncFrame, rec.file.c_str());
     }
     ReconcileHeldKeys(rec, "taking over");
+    StopFastForward();
     // The writer goes on as it was: the keys, cursor and fps it wrote last are what the replay
     // answered, so from here on only real changes get written.
     g_playing.reset();
@@ -1002,6 +1073,127 @@ void OnFrameReplaying(bool takeOverAsked) {
         s.rngDriftFrame = drift;
         s.desyncFrame = desync;
     });
+    if (g_pauseAt >= 0 && g_frame >= uint32_t(g_pauseAt)) ReachedPauseAt();
+}
+
+// Arms a replay of `rec` for the next load (hotkey thread). `pauseAt`: fast-forward to that
+// frame and pause there (-1 = play at normal speed). False if something else is going on.
+bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
+    {
+        std::lock_guard lock(g_pendingLock);
+        g_pending = rec;
+    }
+    g_pendingPauseAt = pauseAt;
+    Mode expected = Mode::Idle;
+    if (!g_mode.compare_exchange_strong(expected, Mode::ArmedReplay)) {  // something else started
+        g_pendingPauseAt = -1;
+        return false;
+    }
+    determinism::SetForcedForInputs(true);
+    // The load runs at the recording's fps too, like it did when it was recorded.
+    determinism::SetFpsOverride(rec->fps > 0.0f ? rec->fps : 0.0f);
+    g_stopRequested = false;
+    SetStatus([&](ReplayStatus& s) {
+        s = ReplayStatus{};
+        s.file = rec->file;
+        s.frames = rec->frames;
+        s.pauseAt = pauseAt;
+    });
+    LOG("Replay armed: %s (%u frames, map %s%s), waiting for a load", rec->file.c_str(), rec->frames,
+        rec->map.c_str(), pauseAt >= 0 ? (", pause at frame " + std::to_string(pauseAt)).c_str() : "");
+    return true;
+}
+
+// Asks the game thread to make the game quickload. The game's bindings go in two steps: your
+// key (from your profile) runs the command "GBA_QuickLoad", and that is itself the name of a
+// binding (BaseBindings in DishonoredInput.ini) whose command is "Dis_Load 13". The input code
+// looks a key event's name up in that same list, so an event *named* GBA_QuickLoad runs
+// "Dis_Load 13" directly, whichever key you use for it. False if the name doesn't exist.
+bool SendQuickload() {
+    int32_t name = game::FindName("GBA_QuickLoad");
+    if (name < 0) {
+        LOG("Rewind: the game has no GBA_QuickLoad binding name");
+        return false;
+    }
+    g_quickloadKey = name;
+    LOG("Rewind: sending GBA_QuickLoad (quickload)");
+    return true;
+}
+
+// The rewind's steps on the hotkey thread (see Rewind()).
+void TickRewind() {
+    if (g_rewindRequested.exchange(false) && !g_rewindWaiting) {
+        std::string file;
+        int64_t from = -1;
+        switch (g_mode.load()) {
+            case Mode::Recording:
+                file = LastFile();
+                g_stopRequested = true;
+                break;
+            case Mode::Replaying: {
+                ReplayStatus s = Status();
+                file = s.file;
+                from = s.frame;
+                g_stopRequested = true;
+                break;
+            }
+            case Mode::Idle: file = LastFile(); break;
+            default:
+                overlay::Toast("Rewind: cancel the armed recording or replay first");
+                return;
+        }
+        if (file.empty()) {
+            overlay::Toast("Nothing to rewind yet: record something first");
+            return;
+        }
+        g_rewindFile = file;
+        g_rewindFrom = from;
+        g_rewindWaiting = true;
+        g_rewindAskedAt = timectl::RealSeconds();
+        // The game thread has to run frames to stop the recording and to load the save.
+        if (timectl::IsPaused()) timectl::TogglePause();
+    }
+    // The game fades out before a quickload's loading screen; that part is fast-forwarded too
+    // (OnLoadStart ends it). If no load comes, it ends after 10 s, so live play isn't sped up.
+    if (g_rewindLoadDeadline > 0.0) {
+        if (g_mode != Mode::ArmedReplay || !timectl::FastForward()) {
+            g_rewindLoadDeadline = 0.0;  // the load started (OnLoadStart), or the replay was cancelled
+        } else if (timectl::RealSeconds() > g_rewindLoadDeadline) {
+            LOG("Rewind: no loading screen within 10 s, fast-forward off");
+            timectl::SetFastForward(false);
+            g_rewindLoadDeadline = 0.0;
+        }
+    }
+    if (!g_rewindWaiting) return;
+    if (g_mode != Mode::Idle) {  // the game thread hasn't stopped the recording or replay yet
+        if (timectl::RealSeconds() - g_rewindAskedAt > 5.0) {
+            g_rewindWaiting = false;
+            LOG("Rewind: the recording or replay didn't stop, giving up");
+            overlay::Toast("Rewind didn't work (see log)");
+        }
+        return;
+    }
+    g_rewindWaiting = false;
+    std::string error;
+    std::shared_ptr<Recording> rec = LoadRecording(g_rewindFile, error);
+    if (!rec) {
+        LOG("Rewind: %s", error.c_str());
+        overlay::Toast(("Can't rewind: " + error).c_str());
+        return;
+    }
+    uint32_t from = g_rewindFrom >= 0 ? std::min(uint32_t(g_rewindFrom), rec->frames - 1) : rec->frames - 1;
+    uint32_t target = FramesBack(*rec, from, g_rewindSeconds);
+    if (!ArmReplay(rec, int32_t(target))) return;
+    LOG("Rewind: %s, from frame %u back %.2f s to frame %u", rec->file.c_str(), from, g_rewindSeconds.load(), target);
+    char toast[128];
+    if (SendQuickload()) {
+        timectl::SetFastForward(true);
+        g_rewindLoadDeadline = timectl::RealSeconds() + 10.0;
+        snprintf(toast, sizeof(toast), "Rewinding to frame %u", target);
+    } else {
+        snprintf(toast, sizeof(toast), "Rewind to frame %u armed: load the save (quickload failed, see log)", target);
+    }
+    overlay::Toast(toast);
 }
 
 }  // namespace
@@ -1041,6 +1233,37 @@ void TakeOver() {
     overlay::Toast("Taking over at the next frame");
 }
 
+void Rewind() { g_rewindRequested = true; }
+float RewindSeconds() { return g_rewindSeconds; }
+bool PauseAtOn() { return g_pauseAtOn; }
+void SetPauseAtOn(bool on) { g_pauseAtOn = on; }
+int32_t PauseAtFrame() { return g_pauseAtFrame; }
+void SetPauseAtFrame(int32_t frame) { g_pauseAtFrame = std::max(frame, 0); }
+
+uint32_t FramesIn(const std::string& file) {
+    // The panel asks every frame, so known lengths are kept. A finished recording ends with
+    // "end=<frames>" and a "# stopped" line; read just the file's last bytes.
+    static std::mutex lock;
+    static std::unordered_map<std::string, uint32_t> known;
+    std::lock_guard guard(lock);
+    if (auto found = known.find(file); found != known.end()) return found->second;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (ReplayDir() + L"\\" + Widen(file)).c_str(), L"rb") || !f) return 0;
+    char tail[513] = {};
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, std::max(0L, size - 512), SEEK_SET);
+    size_t got = fread(tail, 1, 512, f);
+    fclose(f);
+    tail[got] = 0;
+    uint32_t frames = 0;
+    for (const char* p = tail; (p = std::strstr(p, "end=")) != nullptr; p += 4) {
+        frames = uint32_t(std::strtoul(p + 4, nullptr, 10));  // the last one counts
+    }
+    if (frames) known[file] = frames;  // a file without its end line may still be written
+    return frames;
+}
+
 bool TakeOverPending() { return g_takeOverRequested && g_mode == Mode::Replaying; }
 bool TakeOverAtEnd() { return g_takeOverAtEnd.load() == 1; }
 void ToggleTakeOverAtEnd() { g_takeOverAtEnd = g_takeOverAtEnd.load() == 1 ? 0 : 1; }
@@ -1068,11 +1291,13 @@ ReplayStatus Status() {
 }
 
 void Tick() {
-    if (g_takeOverAtEnd.load() < 0) {  // first call: the setting's starting value
+    if (g_takeOverAtEnd.load() < 0) {  // first call: the settings' starting values
+        g_rewindSeconds = std::clamp(settings::GetFloat(L"Replay", L"RewindSeconds", 2.0f), 0.0f, 3600.0f);
         int on = settings::GetString(L"Replay", L"TakeOverAtEnd", L"0") != L"0" ? 1 : 0;
         int unread = -1;
         g_takeOverAtEnd.compare_exchange_strong(unread, on);
     }
+    TickRewind();
     if (!g_replayRequested.exchange(false)) return;
     Mode mode = g_mode;
     if (mode == Mode::ArmedReplay) {
@@ -1083,6 +1308,8 @@ void Tick() {
                 std::lock_guard lock(g_pendingLock);
                 g_pending.reset();
             }
+            g_pendingPauseAt = -1;
+            timectl::SetFastForward(false);  // a rewind's fast-forward up to its load
             determinism::SetFpsOverride(0.0f);
             determinism::SetForcedForInputs(false);
             LOG("Replay cancelled");
@@ -1113,22 +1340,7 @@ void Tick() {
         overlay::Toast(("Can't replay: " + error).c_str());
         return;
     }
-    {
-        std::lock_guard lock(g_pendingLock);
-        g_pending = rec;
-    }
-    Mode expected = Mode::Idle;
-    if (!g_mode.compare_exchange_strong(expected, Mode::ArmedReplay)) return;  // something else started
-    determinism::SetForcedForInputs(true);
-    // The load runs at the recording's fps too, like it did when it was recorded.
-    determinism::SetFpsOverride(rec->fps > 0.0f ? rec->fps : 0.0f);
-    g_stopRequested = false;
-    SetStatus([&](ReplayStatus& s) {
-        s = ReplayStatus{};
-        s.file = rec->file;
-        s.frames = rec->frames;
-    });
-    LOG("Replay armed: %s (%u frames, map %s), waiting for a load", file.c_str(), rec->frames, rec->map.c_str());
+    if (!ArmReplay(rec, g_pauseAtOn ? g_pauseAtFrame.load() : -1)) return;
     overlay::Toast("Replay armed: load the save it was recorded from");
 }
 
@@ -1139,6 +1351,8 @@ void OnLoadStart() {
         FinishRecording("a loading screen started");
     } else if (g_mode == Mode::Replaying) {
         FinishReplay("a loading screen started");
+    } else if (g_mode == Mode::ArmedReplay && timectl::FastForward()) {
+        timectl::SetFastForward(false);  // a rewind's quickload got here; the replay fast-forwards again
     }
 }
 
@@ -1186,6 +1400,11 @@ void OnClientTick() {
             NoteInjected(e);
         }
         g_inputQueue.clear();
+    }
+    // A rewind's quickload: a Pressed and a Released of GBA_QuickLoad (see SendQuickload).
+    if (int32_t key = g_quickloadKey.exchange(-1); key >= 0) {
+        input::Inject(Event{'K', 0, key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0});
+        input::Inject(Event{'K', 0, key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0});
     }
     if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
     if (g_frame >= g_playing->events.size()) return;

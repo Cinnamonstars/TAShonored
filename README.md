@@ -48,11 +48,13 @@ trails and ghosts, position save/load, and input recording with exact replays.
     on every frame show whether it stayed in sync.
   - **Take over** a replay at any frame and keep playing yourself. The result is a new recording,
     so you can redo just the part after a mistake.
+  - **Rewind:** one key goes back a few seconds. It loads your quicksave, fast-forwards the replay
+    to just before where you were, and pauses there for you to take over.
   - Recordings are plain text and can be edited in any text editor.
   - Known limit: a rare one-frame wobble in an NPC animation job changes the random numbers.
     Usually that doesn't affect the player, but once it moved the camera by one unit after a
     landing.
-- **Next:** rewind (replay to a chosen frame, then take over) and the input editor. See
+- **Next:** the input editor. See
   [docs/roadmap.md](docs/roadmap.md) for the full plan.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
@@ -103,10 +105,20 @@ regen just 20 in total.
      unless you're holding them too. The new recording (`rec-…-from<frame>.tasinputs`) has the
      replayed frames followed by yours. With *Take over at the end* checked, a replay that reaches
      its last frame keeps recording your input.
+   - **Rewind:** while recording or replaying (or afterwards, for your last recording), press
+     *Rewind*. It stops, makes the game quickload, replays the recording from its start as fast as
+     your PC can draw, and pauses 2 s of game time before where you were (`RewindSeconds` under
+     `[Replay]` in settings.ini). Then take over as above. The recording must have started from
+     your current quicksave; if not, the replay says so and is out of sync from the start. You
+     still dismiss the loading screen with a key, as usual.
+   - **Fast-forward to frame:** check it next to *Replay* and pick a frame. The replay
+     fast-forwards there and pauses.
+   - While paused during recording or replay, the panel doesn't react to clicks (no frames are
+     drawn). Use the hotkeys, or hold the click while you advance a frame.
    - While recording or replaying, the game runs on a fixed time step at your fps cap (fps binds
      work), and F8 (load position) is off.
-   - These have no keys by default; set `RecordInputs`, `ReplayInputs`, `StopInputs` and
-     `TakeOver` in settings.ini to use keys.
+   - These have no keys by default; set `RecordInputs`, `ReplayInputs`, `StopInputs`,
+     `TakeOver` and `Rewind` in settings.ini to use keys.
 
 To move the panel, drag it with the same mouse button. The position is remembered.
 

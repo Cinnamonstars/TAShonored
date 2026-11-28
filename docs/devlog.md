@@ -514,3 +514,67 @@ draws random numbers, and with the drift it got different ones. The rand() gener
 always gives the same sequence after a reseed. A "drift" only means a different caller got a
 given number, which is why the two runs' hashes can match again on frames apart. The fix is
 still the job queue (section 8). Until then, a replay can drift after a big landing.
+
+## 10. Rewind (roadmap step 5)
+
+The game has far too much state to snapshot, so rewind works the way PC TAS tools do it: load
+the save the recording started from, replay its inputs up to an earlier frame, and pause there.
+From there you can step, watch or take over. Replay and take over (section 9) already did all of
+that by hand; rewind just puts it on one key:
+- **Rewind** (hotkey or panel, while recording, replaying or idle) stops what's running, arms a
+  replay of that recording, and sets it to pause `[Replay] RewindSeconds` (default 2) of *game
+  time* before where you were. It counts back frame by frame with the recording's own fps, since
+  fps binds make frames different lengths. Then it makes the game quickload.
+- **Quickload.** The first build read the quickload key from `DishonoredInput.ini`. That file had
+  F9, but F9 wasn't the owner's quickload key. The ini only holds the defaults; your own binds come
+  from your profile (`OnlineProfileSettings` has a `PSI_GBA_QuickLoad` entry). The game's bindings
+  work in two steps:
+  - your key runs the command `GBA_QuickLoad`;
+  - that's the name of another binding (`BaseBindings`) whose command is `Dis_Load 13`, a native
+    exec function of the engine (save slot 13).
+  The input code looks a key event's *name* up in that one list of bindings. So TAShonored sends
+  an event named `GBA_QuickLoad` (a Pressed and a Released, like recorded input), and that runs
+  `Dis_Load 13` whatever key you use. If the recording didn't start from the current quicksave,
+  the replay warns and is out of sync from frame 0. The loading screen still waits for "press any
+  key".
+- **Fast-forward** up to the target: `time_control` stops pacing the fixed-step frames, so each
+  one starts as soon as the last is done. The game's own clock still moves one fixed step per
+  frame, so nothing in the game sees a difference. It can't skip *drawing* frames, though. What's
+  drawn feeds back into the game: characters on screen animate differently from ones off screen
+  (UE3 skips animation updates for meshes that weren't rendered). So fast-forward goes only as fast
+  as the PC can render uncapped. The log says how fast it got. Fast-forward only runs during a
+  replay, before its target, so live play can never be sped up.
+- The panel also has **Fast-forward to frame N** for a normal replay: a slider over the
+  recording's length plus +-1/+-10 buttons. The panel only gets the mouse, so you can't type a
+  number.
+
+**First test (2026-11-28).** Rewind while replaying works, including a second rewind from the
+paused target. "Fast-forward to frame" works. Results:
+- **Fast-forward speed:** 288-371 frames per second, so 1.2-1.5x for 250 fps recordings. That's
+  as expected, since drawing each frame is the limit. LiveSplit's 10x cutscene speed-up is no way
+  around it: that one is *time dilation* (the world speed value). Each frame then covers 10x
+  the game time, so movement and physics take bigger steps, and a replay would be out of sync at
+  once. Cutscenes are scripted, so it doesn't matter there.
+- **The quickload key was wrong** (see above).
+- **A recording that couldn't be read back:** one frame right after a pause had over a thousand
+  mouse-wheel events (11,593 characters on one line), probably a scroll-wheel jump bind used
+  during the pause. The reader cut lines at 8,192 characters. It now reads lines of any length.
+- **Shift + Delete didn't step.** Hotkeys needed their modifiers to match exactly, so with Shift
+  held (sprint), Delete wasn't the Step key any more. Now extra modifiers are ignored, unless
+  another binding on the same key names them (End vs Ctrl+End).
+- **The panel can't be clicked while paused in fixed-step mode.** That's not because of the
+  hooks. Pause holds the game thread at the start of a frame, so the rendering thread gets nothing
+  to draw, and nothing calls `Present`. The overlay is drawn and reads the mouse inside `Present`,
+  so it stands still too. Each frame step draws one frame, so a click held during a step gets
+  through. (Outside fixed-step mode, pause just stops the clock, the game keeps drawing, and the
+  panel works.)
+
+**Second test: rewind works end to end.**
+- The `GBA_QuickLoad` event starts the load 0.16 s after the key.
+- Rewind from a replay (frame 2002 back to 1502) fast-forwarded at 388 frames per second and
+  paused on 1502. Taking over there released D and S and pressed W.
+- Rewind from that branch while recording (2945 back to 2630) went the same way at 419 frames
+  per second. Every replay stayed in sync.
+- One rewind took 6.5 s before the loading screen appeared: the speed was at 25%, so the game's
+  fade-out before a quickload ran in slow motion too. Now a rewind fast-forwards from the
+  quickload until the loading screen appears (at most 10 s, in case no load comes).
