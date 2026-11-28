@@ -491,8 +491,14 @@ resumed) and at the end. Branches of branches work too. Of four replays of branc
 in sync to the end, and the fourth is the drift case below. The
 log shows each take over releasing the keys the replay held (Shift, Space, the right mouse
 button). In the "hold W, pause, take over" test nothing had to be pressed: the replay had pressed
-W itself at frame 18 and never let go, so the game already held it. Not seen yet: a key you hold
-that the replay doesn't (the log would say "pressed W"), and the dropped double press.
+W itself at frame 18 and never let go, so the game already held it.
+
+The real test came next: take over while standing still, holding W during the pause. The log
+says "released S; pressed W" at the take over, and 15 ms later "Dropped a second press of W": the
+W from Windows' queue, one frame after ours, as expected. The checkpoints show the player turning
+from walking backwards (S) to forwards within a few frames. Replaying that branch from the right save stayed in sync for all 4975 frames. (The first
+try loaded a save in another map: the replay warned and was out of sync from frame 0, as it
+should be.)
 
 **The drift reached the player once.** One branch, replayed, went out of sync at frame 5482:
 position exact, camera pitch -5273 instead of -5274. The traces of the run and its replay show
