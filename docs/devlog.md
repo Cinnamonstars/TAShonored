@@ -578,3 +578,48 @@ paused target. "Fast-forward to frame" works. Results:
 - One rewind took 6.5 s before the loading screen appeared: the speed was at 25%, so the game's
   fade-out before a quickload ran in slow motion too. Now a rewind fast-forwards from the
   quickload until the loading screen appears (at most 10 s, in case no load comes).
+
+## 11. A tidier panel, and settings you can change in the game
+
+The panel had grown one section per milestone into one long column. It's now a status line
+(version, fps, map, speed, REC/REPLAY) and three tabs: **Practice**, **TAS** and **Settings**. Most
+people who practice never need the TAS tools, so those sit in their own tab, and the engine
+timing switches (which recording turns on by itself anyway) are under a closed header there.
+Things that only matter while working on the tool (overlay ms, rand() counts, traces) moved to
+Settings → Developer. Lines that said nothing useful most of the time ("Regen idle", "Blink idle")
+are gone; they only appear while something is happening.
+
+The code followed the same split: `overlay.cpp` keeps the frame plumbing (ImGui setup, mouse,
+world drawing, watermark, the tab bar), and each tab has its own file (`panel_practice.cpp`,
+`panel_tas.cpp`, `panel_settings.cpp`). The functions were moved, not rewritten.
+
+**Settings while the game runs.** Until now settings.ini was read once at startup. Now each
+module has setters that apply a value at once and write it to the file
+(`WritePrivateProfileStringW`). Two things to know:
+- The panel gets the mouse but no keyboard, so you can't type a number. Number settings are
+  sliders, and they only hand the value over when you let go. Otherwise dragging would rewrite
+  settings.ini on every frame.
+- Writing a line replaces it whole, so a `; comment` after the value disappears.
+
+**Rebinding hotkeys safely across threads.** Three threads look at the bindings: the hotkey thread
+(every 5 ms), the render thread (to show "[F7]" in the panel) and the game thread (to keep our keys
+out of recordings). That was safe only because bindings never changed. A key plus its modifiers now
+fits in one 32-bit number (key code in the low byte, a bit each for Ctrl, Shift and Alt), stored in
+a `std::atomic<uint32_t>`. Any thread can read it whole, and a change is one write, so no lock is
+needed. The text "Ctrl+End" is built from that number when it's shown. Capturing a new key happens
+on the hotkey thread: the panel only says which action is waiting. Keys that were already held when
+the capture started (like the click on *Set*) don't count, and after the capture every action
+treats the key as already held, so the new key doesn't fire straight away. A counter goes up on
+every change, which tells replay.cpp to rebuild its cache of "keys that are ours".
+
+**Traces are off by default.** Each recording and replay reseeds the random numbers at every load,
+and until now every reseed also started a trace: a file in `traces\`, plus a stack walk on every
+random number the game thread drew for the next 15 s. Replays don't need any of that. They compare
+the hash of the random numbers, which is kept whether or not a trace runs. The trace is for
+finding what still drifts (section 9), so it's now a Developer switch, and before a public release
+it should be compiled out.
+
+**Tested (2026-11-28):** all three tabs, rebinding (including Esc to cancel, and the key surviving
+a reload), the saved display switches and trail toggle, the no-blind slider, and a recording plus
+replay that stayed in sync with no trace file. Overlay time went from 0.77 ms to 0.18 ms per frame,
+mostly because fewer widgets are drawn.

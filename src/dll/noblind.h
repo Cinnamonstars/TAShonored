@@ -17,4 +17,5 @@ void Toggle();
 bool Available();
 bool Enabled();
 float MaxDarkness();
+void SetMaxDarkness(float darkness);  // 0..1, applies at once and is saved
 }  // namespace tas::noblind

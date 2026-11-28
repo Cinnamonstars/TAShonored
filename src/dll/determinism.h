@@ -24,16 +24,16 @@ uint32_t FrameCounter();    // engine frames since TAShonored was loaded (bumped
 bool FixedStepOn();         // ours, or forced by -BENCHMARK on the command line
 void ToggleFixedStep();
 float FixedStepFps();       // frames per game second while the fixed step is on
-void SetFixedStepFps(float fps);
+void SetFixedStepFps(float fps);  // saved
 bool LaunchedWithBenchmark();
 // While the fixed step is on: the game thread's clock stands still during a frame and moves one
 // step between frames, so code that times itself with the real clock does the same work every run.
 bool LockstepClock();
-void ToggleLockstepClock();
+void ToggleLockstepClock();  // saved
 // The fixed step's fps follows the engine's fps cap (your "set Engine MaxSmoothedFrameRate" binds)
 // while the cap is on; otherwise it's FixedStepFps(). EffectiveFps() is what it uses right now.
 bool FollowCap();
-void ToggleFollowCap();
+void ToggleFollowCap();      // saved
 float EffectiveFps();
 double LastDeltaMs();       // the engine's last frame length (GDeltaTime), game time
 
@@ -47,9 +47,9 @@ struct RngInfo {
     uint32_t seed = 0;                // what "reseed" uses ([Research] Seed)
 };
 RngInfo Rng();
-bool ReseedOnLoad();        // reseed when a load starts and when it ends, then trace
+bool ReseedOnLoad();        // reseed when a load starts and when it ends (then trace, if WriteTraces)
 void ToggleReseedOnLoad();
-void ReseedAndTrace();      // now (at the start of the next frame)
+void ReseedAndTrace();      // now (at the start of the next frame); traces only if WriteTraces
 
 // --- For input recording and replay (replay.cpp) ---
 // Locks fixed step, lockstep and reseed-on-load on (the panel can't change them) while true.
@@ -57,13 +57,17 @@ void SetForcedForInputs(bool on);
 bool ControlsLocked();
 void SetFpsOverride(float fps);  // a replay's fps for the coming frames (0 = back to normal)
 uint32_t Seed();                 // what reseeding uses ([Research] Seed)
+void SetSeed(uint32_t seed);     // saved; not while inputs are recorded
 uint32_t RandHash();  // hash of every game-thread rand() result since the last reseed
 bool LastLoadRng(uint32_t& calls, uint32_t& hash);  // the last load's random numbers (false if unknown)
 
-// --- Trace ---
+// --- Trace (research only; off unless [Research] WriteTraces) ---
+bool WriteTraces();
+void SetWriteTraces(bool on);  // saved
 bool Tracing();
 float TraceSeconds();       // game seconds traced so far
 float TraceLength();        // [Research] TraceSeconds
+void SetTraceLength(float seconds);  // saved
 std::string LastTraceFile();  // file name only (the folder is %LOCALAPPDATA%\TAShonored\traces)
 
 }  // namespace tas::determinism

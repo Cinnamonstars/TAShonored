@@ -14,6 +14,7 @@
 #include "savefiles.h"
 #include "settings.h"
 #include "time_control.h"
+#include "trail.h"
 
 // ENTRY POINT
 // When TAShonoredLoader injects this DLL, Windows calls DllMain inside
@@ -29,6 +30,7 @@ DWORD WINAPI MainThread(LPVOID) {
     LOG("TAShonored %s loaded", TASHONORED_VERSION);
     tas::settings::Init();
     tas::hotkeys::LoadSettings();
+    tas::trail::LoadSettings();
     tas::game::Init();
 
     if (MH_Initialize() != MH_OK) {

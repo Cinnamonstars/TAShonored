@@ -46,8 +46,10 @@ struct Screens {
     bool missionStats = false;  // mission complete stats screen
 };
 
-// Render thread, every frame. Run time pauses with the Esc menu unless settings.ini
-// [Trail] PauseWithMenu=0 (real runs keep timing while paused).
+void LoadSettings();  // once at startup: [Trail] Show, ShowBlinks, PauseWithMenu
+
+// Render thread, every frame. Run time pauses with the Esc menu unless PauseWithMenu is off
+// (real runs keep timing while paused).
 void Update(const game::PlayerSnapshot& player, const std::string& map, const Screens& screens,
             double gameSeconds);
 void Draw(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer, const std::string& map);
@@ -57,8 +59,10 @@ void NewAttempt();   // finish the current attempt, start recording a new one
 void StartFresh();   // drop the current attempt and your attempts through this map (best runs stay)
 void ExportGhost();  // write your last attempt to a file (see Export() in trail.cpp for which one)
 void NextGhost();    // switch to the next ghost choice (hotkey)
-void Toggle();       // show/hide the path lines and the ghost dot (recording continues)
-void ToggleBlinks(); // show/hide the blink markers (separate from Toggle)
+void Toggle();       // show/hide the path lines and the ghost dot (recording continues); saved
+void ToggleBlinks(); // show/hide the blink markers (separate from Toggle); saved
+bool PauseWithMenu();
+void SetPauseWithMenu(bool on);  // saved
 
 // Render thread (panel).
 bool Visible();

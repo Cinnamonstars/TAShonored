@@ -16,6 +16,12 @@ void TogglePanel();
 void ToggleLayoutMode();           // interact mode: click the panel's buttons, drag it; position is saved
 bool InteractModeOn();
 int ClickButtonVk();               // the mouse button that clicks the panel ([Panel] ClickButton)
+const char* ClickButtonHint();     // "right-click"
+// Choosing the click button (Settings tab, render thread). SetClickButton saves it.
+int ClickButtonCount();
+const char* ClickButtonName(int index);
+int ClickButtonIndex();
+void SetClickButton(int index);
 void RequestUnload();
 bool UnloadRequested();
 void Toast(const char* text);      // short message in the middle of the screen for 2 s (any thread)

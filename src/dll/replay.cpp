@@ -134,10 +134,15 @@ std::string UnrealKeyName(int vk) {
 // Is this key one of TAShonored's hotkeys (or the panel's click button in interact mode)?
 // Those shouldn't reach the game, or end up in a recording, while inputs are recorded.
 std::unordered_map<int32_t, bool> g_ourKeyCache;  // game thread only
+uint32_t g_ourKeyCacheGeneration = 0;            // hotkeys::Generation() the cache was built for
 
 bool IsOurKey(int32_t nameIndex) {
     std::string name = Lower(game::NameText(nameIndex));
     if (overlay::InteractModeOn() && name == Lower(UnrealKeyName(overlay::ClickButtonVk()))) return true;
+    if (uint32_t generation = hotkeys::Generation(); generation != g_ourKeyCacheGeneration) {
+        g_ourKeyCache.clear();  // a key was rebound in the Settings tab
+        g_ourKeyCacheGeneration = generation;
+    }
     auto cached = g_ourKeyCache.find(nameIndex);
     if (cached != g_ourKeyCache.end()) return cached->second;
     bool ours = false;
@@ -1235,6 +1240,10 @@ void TakeOver() {
 
 void Rewind() { g_rewindRequested = true; }
 float RewindSeconds() { return g_rewindSeconds; }
+void SetRewindSeconds(float seconds) {
+    g_rewindSeconds = std::clamp(seconds, 0.0f, 3600.0f);
+    settings::SetFloat(L"Replay", L"RewindSeconds", g_rewindSeconds);
+}
 bool PauseAtOn() { return g_pauseAtOn; }
 void SetPauseAtOn(bool on) { g_pauseAtOn = on; }
 int32_t PauseAtFrame() { return g_pauseAtFrame; }
@@ -1266,7 +1275,11 @@ uint32_t FramesIn(const std::string& file) {
 
 bool TakeOverPending() { return g_takeOverRequested && g_mode == Mode::Replaying; }
 bool TakeOverAtEnd() { return g_takeOverAtEnd.load() == 1; }
-void ToggleTakeOverAtEnd() { g_takeOverAtEnd = g_takeOverAtEnd.load() == 1 ? 0 : 1; }
+void ToggleTakeOverAtEnd() {
+    int on = g_takeOverAtEnd.load() == 1 ? 0 : 1;
+    g_takeOverAtEnd = on;
+    settings::SetBool(L"Replay", L"TakeOverAtEnd", on == 1);
+}
 
 std::string LastFile() { return g_lastFileReady ? std::string(g_lastFile) : std::string(); }
 uint32_t RecordedFrames() { return g_framesSoFar; }
@@ -1293,7 +1306,7 @@ ReplayStatus Status() {
 void Tick() {
     if (g_takeOverAtEnd.load() < 0) {  // first call: the settings' starting values
         g_rewindSeconds = std::clamp(settings::GetFloat(L"Replay", L"RewindSeconds", 2.0f), 0.0f, 3600.0f);
-        int on = settings::GetString(L"Replay", L"TakeOverAtEnd", L"0") != L"0" ? 1 : 0;
+        int on = settings::GetBool(L"Replay", L"TakeOverAtEnd", false) ? 1 : 0;
         int unread = -1;
         g_takeOverAtEnd.compare_exchange_strong(unread, on);
     }

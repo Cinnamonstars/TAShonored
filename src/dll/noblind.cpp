@@ -86,5 +86,13 @@ void Toggle() {
 bool Available() { return g_available; }
 bool Enabled() { return g_noBlindEnabled != 0; }
 float MaxDarkness() { return g_maxDarkness; }
+void SetMaxDarkness(float darkness) {
+    g_maxDarkness = std::clamp(darkness, 0.0f, 1.0f);
+    // One aligned 4-byte write: the detour on the game thread sees either the old or the new value.
+    uint32_t bits;
+    std::memcpy(&bits, &g_maxDarkness, 4);
+    g_maxAlphaBits = bits;
+    settings::SetFloat(L"NoBlind", L"MaxDarkness", g_maxDarkness);
+}
 
 }  // namespace tas::noblind

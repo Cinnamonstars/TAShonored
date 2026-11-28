@@ -8,22 +8,18 @@
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <string>
-#include <vector>
 
-#include "determinism.h"
 #include "game.h"
 #include "hotkeys.h"
 #include "log.h"
-#include "noblind.h"
+#include "panel.h"
 #include "paths.h"
-#include "practice.h"
 #include "replay.h"
 #include "settings.h"
 #include "time_control.h"
@@ -61,21 +57,25 @@ float g_imguiDeltaTime = 1.0f / 60.0f;
 // button: in the Esc menu that would also click whatever game menu item is under the panel.
 struct ClickButton {
     const wchar_t* name;  // as written in settings.ini
+    const char* label;    // shown in the Settings tab
     int vk;               // Windows virtual key code
     const char* hint;     // shown in the panel
 };
 constexpr ClickButton kClickButtons[] = {
-    {L"Right", VK_RBUTTON, "right-click"},  {L"Left", VK_LBUTTON, "left-click"},
-    {L"Middle", VK_MBUTTON, "middle-click"}, {L"Mouse4", VK_XBUTTON1, "click Mouse4"},
-    {L"Mouse5", VK_XBUTTON2, "click Mouse5"},
+    {L"Right", "Right", VK_RBUTTON, "right-click"},   {L"Left", "Left", VK_LBUTTON, "left-click"},
+    {L"Middle", "Middle", VK_MBUTTON, "middle-click"}, {L"Mouse4", "Mouse4", VK_XBUTTON1, "click Mouse4"},
+    {L"Mouse5", "Mouse5", VK_XBUTTON2, "click Mouse5"},
 };
-ClickButton g_click = kClickButtons[0];
+constexpr int kClickButtonCount = int(sizeof(kClickButtons) / sizeof(kClickButtons[0]));
+// Index into kClickButtons. Atomic: the game thread reads it too (replay.cpp keeps the click
+// from the game while recording in interact mode), and the Settings tab can change it.
+std::atomic<int> g_click{0};
 
 void LoadClickButton() {
     std::wstring name = settings::GetString(L"Panel", L"ClickButton", kClickButtons[0].name);
-    for (const ClickButton& b : kClickButtons) {
-        if (_wcsicmp(name.c_str(), b.name) == 0) {
-            g_click = b;
+    for (int i = 0; i < kClickButtonCount; ++i) {
+        if (_wcsicmp(name.c_str(), kClickButtons[i].name) == 0) {
+            g_click = i;
             return;
         }
     }
@@ -118,6 +118,7 @@ bool Init(IDirect3DDevice9* device) {
     g_device = device;
     g_window = window;
     LoadClickButton();
+    panel::LoadOptions();
     QueryPerformanceFrequency(&g_qpcFrequency);
     QueryPerformanceCounter(&g_lastFrameGame);
     g_lastFrameReal = timectl::RealSeconds();
@@ -156,8 +157,8 @@ void UpdateFrameTime() {
 void DrawTimeBanner() {
     char text[96];
     if (timectl::IsPaused()) {
-        snprintf(text, sizeof(text), "PAUSED   [%s] step   [%s] resume", hotkeys::Label(hotkeys::Action::Step),
-                 hotkeys::Label(hotkeys::Action::Pause));
+        snprintf(text, sizeof(text), "PAUSED   [%s] step   [%s] resume",
+                 hotkeys::Label(hotkeys::Action::Step).c_str(), hotkeys::Label(hotkeys::Action::Pause).c_str());
     } else if (timectl::Speed() < 1.0) {
         snprintf(text, sizeof(text), "SLOW MOTION %.0f%%", timectl::Speed() * 100.0);
     } else {
@@ -179,135 +180,6 @@ double NowSeconds() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return double(now.QuadPart) / double(g_qpcFrequency.QuadPart);
-}
-
-// --- Mana history for the graph: one sample every 20 ms, last 12 seconds ---
-struct ManaSample {
-    float mana;
-    float target;  // where regen will take mana
-};
-constexpr int kHistorySamples = 600;
-constexpr double kHistoryInterval = 0.02;
-std::array<ManaSample, kHistorySamples> g_history{};
-int g_historyHead = 0;  // next slot to write
-int g_historyCount = 0;
-double g_lastSampleTime = 0.0;
-
-void RecordHistory(const game::PlayerSnapshot& p) {
-    if (!p.valid) {
-        g_lastSampleTime = 0.0;  // resume cleanly after a loading screen
-        return;
-    }
-    double now = NowSeconds();
-    if (g_lastSampleTime == 0.0) g_lastSampleTime = now - kHistoryInterval;
-    // Push one sample per elapsed interval, so the time axis stays correct even at 2.5 fps.
-    int pushed = 0;
-    while (now - g_lastSampleTime >= kHistoryInterval && pushed < kHistorySamples) {
-        g_history[g_historyHead] = {float(p.mana), float(p.RegenTarget())};
-        g_historyHead = (g_historyHead + 1) % kHistorySamples;
-        g_historyCount = std::min(g_historyCount + 1, kHistorySamples);
-        g_lastSampleTime += kHistoryInterval;
-        ++pushed;
-    }
-    if (pushed == kHistorySamples) g_lastSampleTime = now;
-}
-
-constexpr ImU32 kManaColor = IM_COL32(70, 150, 255, 255);
-constexpr ImU32 kRegenColor = IM_COL32(120, 170, 255, 110);
-constexpr ImU32 kTickColor = IM_COL32(0, 0, 0, 200);
-constexpr ImU32 kFrameColor = IM_COL32(255, 255, 255, 90);
-constexpr ImU32 kBackgroundColor = IM_COL32(15, 15, 25, 220);
-
-// Our own mana bar: exact value, queued regen in a lighter color, a tick every 20 (one blink).
-void DrawManaBar(const game::PlayerSnapshot& p, float width) {
-    float height = ImGui::GetFontSize() * 1.4f;
-    float maxMana = p.manaMax > 0 ? float(p.manaMax) : 100.0f;
-    ImVec2 pos = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(width, height));  // reserve the space in the window layout
-    auto x = [&](float m) { return pos.x + width * std::clamp(m / maxMana, 0.0f, 1.0f); };
-
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), kBackgroundColor);
-    if (p.regenRemaining > 0) {
-        draw->AddRectFilled(ImVec2(x(float(p.mana)), pos.y), ImVec2(x(float(p.RegenTarget())), pos.y + height),
-                            kRegenColor);
-    }
-    draw->AddRectFilled(pos, ImVec2(x(float(p.mana)), pos.y + height), kManaColor);
-    for (int m = game::kBlinkManaCost; m < int(maxMana); m += game::kBlinkManaCost) {
-        draw->AddLine(ImVec2(x(float(m)), pos.y), ImVec2(x(float(m)), pos.y + height), kTickColor, 2.0f);
-    }
-    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), kFrameColor);
-
-    char label[32];
-    snprintf(label, sizeof(label), "%d / %d", p.mana, p.manaMax);
-    ImVec2 textSize = ImGui::CalcTextSize(label);
-    draw->AddText(ImVec2(pos.x + (width - textSize.x) * 0.5f, pos.y + (height - textSize.y) * 0.5f),
-                  IM_COL32_WHITE, label);
-}
-
-// Mana (solid) and regen target (faint) over the last 12 seconds, newest on the right.
-void DrawManaGraph(float maxMana, float width) {
-    float height = ImGui::GetFontSize() * 4.0f;
-    ImVec2 pos = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(width, height));
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height), kBackgroundColor);
-    for (int m = game::kBlinkManaCost; m < int(maxMana); m += game::kBlinkManaCost) {
-        float y = pos.y + height - height * float(m) / maxMana;
-        draw->AddLine(ImVec2(pos.x, y), ImVec2(pos.x + width, y), IM_COL32(255, 255, 255, 25));
-    }
-    draw->AddRect(pos, ImVec2(pos.x + width, pos.y + height), kFrameColor);
-    if (g_historyCount < 2) return;
-
-    static std::array<ImVec2, kHistorySamples> manaLine, targetLine;
-    int first = kHistorySamples - g_historyCount;  // empty space on the left until the buffer fills
-    for (int i = 0; i < g_historyCount; ++i) {
-        const ManaSample& s = g_history[(g_historyHead - g_historyCount + i + kHistorySamples) % kHistorySamples];
-        float px = pos.x + width * float(first + i) / float(kHistorySamples - 1);
-        manaLine[i] = ImVec2(px, pos.y + height - height * std::clamp(s.mana / maxMana, 0.0f, 1.0f));
-        targetLine[i] = ImVec2(px, pos.y + height - height * std::clamp(s.target / maxMana, 0.0f, 1.0f));
-    }
-    draw->AddPolyline(targetLine.data(), g_historyCount, kRegenColor, ImDrawFlags_None, 1.5f);
-    draw->AddPolyline(manaLine.data(), g_historyCount, kManaColor, ImDrawFlags_None, 2.0f);
-}
-
-void DrawManaSection(const game::PlayerSnapshot& p) {
-    float width = ImGui::GetFontSize() * 26.0f;
-    DrawManaBar(p, width);
-    ImGui::Text("Blinks available: %d", p.mana / game::kBlinkManaCost);
-    // When regen will reach the next blink's worth of mana (e.g. 60 = three blinks).
-    int nextBlinkMana = (p.mana / game::kBlinkManaCost + 1) * game::kBlinkManaCost;
-    if (p.regenRemaining > 0 && nextBlinkMana <= p.RegenTarget()) {
-        float seconds = std::max(0.0f, p.regenCountdown) + float(nextBlinkMana - p.mana - 1) * game::kRegenStepTime;
-        ImGui::Text("%d blinks (%d mana) in %.2f s", nextBlinkMana / game::kBlinkManaCost, nextBlinkMana, seconds);
-    }
-    if (p.regenRemaining > 0) {
-        if (p.regenInProgress) {
-            ImGui::Text("Regen  +%d -> %d, done in %.2f s", p.regenRemaining, p.RegenTarget(),
-                        p.SecondsToRegenTarget());
-        } else {
-            ImGui::Text("Regen  starts in %.2f s  (+%d -> %d, done in %.2f s)", std::max(0.0f, p.regenCountdown),
-                        p.regenRemaining, p.RegenTarget(), p.SecondsToRegenTarget());
-        }
-    } else {
-        ImGui::TextDisabled("Regen  idle");
-    }
-    if (!p.hasBlink) {
-        ImGui::TextDisabled("Blink  not unlocked");
-    } else {
-        if (p.blinkActive) {
-            ImGui::Text("Blink  active %.2f s   (range %.0f)", p.blinkTimer, p.blinkRange);
-        } else {
-            ImGui::TextDisabled("Blink  idle   (range %.0f)", p.blinkRange);
-        }
-        if (p.blinkAiming) {
-            float dx = p.blinkTarget.x - p.position.x, dy = p.blinkTarget.y - p.position.y;
-            ImGui::Text("Aim    %.0f away horizontally, height %+.0f", std::sqrt(dx * dx + dy * dy),
-                        p.blinkTarget.z - p.position.z);
-        }
-    }
-    DrawManaGraph(p.manaMax > 0 ? float(p.manaMax) : 100.0f, width);
-    ImGui::TextDisabled("mana over the last 12 s (faint = regen target)");
 }
 
 // Things drawn into the 3D world: trail, ghost, blink target.
@@ -349,330 +221,6 @@ void DrawToast() {
     draw->AddRectFilled(ImVec2(pos.x - 8.0f, pos.y - 5.0f), ImVec2(pos.x + size.x + 8.0f, pos.y + size.y + 5.0f),
                         IM_COL32(0, 0, 0, 170), 4.0f);
     draw->AddText(pos, IM_COL32(255, 255, 255, 255), text.c_str());
-}
-
-// " [F4]" for an action that has a key, "" for one that doesn't.
-std::string KeyHint(hotkeys::Action action) {
-    const char* key = hotkeys::Label(action);
-    return *key ? std::string(" [") + key + "]" : std::string();
-}
-
-// `interactive`: the panel takes the mouse this frame, so its buttons can be clicked.
-void DrawPracticeSection(bool interactive) {
-    using hotkeys::Action;
-    using hotkeys::Label;
-    ImGui::SeparatorText("Practice");
-    std::string saved = practice::SavedLevel();
-    if (practice::HasSaved()) {
-        ImGui::Text("Position [%s] save [%s] load   saved in %s", Label(Action::SavePosition),
-                    Label(Action::LoadPosition), saved.c_str());
-    } else {
-        ImGui::Text("Position [%s] save [%s] load   nothing saved", Label(Action::SavePosition),
-                    Label(Action::LoadPosition));
-    }
-    trail::AttemptInfo attempt = trail::Attempt();
-    ImGui::Text("Attempt  %.1f s, %d blink%s%s", attempt.seconds, attempt.blinks, attempt.blinks == 1 ? "" : "s",
-                game::IsPauseMenuOpen() ? "  (paused: game menu open)" : "");
-    if (attempt.complete) {
-        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "         mission complete (attempt ends at the next load)");
-    }
-    if (std::string split = trail::LastSplit(); !split.empty()) ImGui::Text("Split    %s", split.c_str());
-
-    // The ghost you're racing; the list picks another (best run, last attempt, ghost files).
-    trail::GhostInfo ghost = trail::Ghost();
-    char preview[200];
-    if (ghost.present) {
-        snprintf(preview, sizeof(preview), "%s (%.1f s%s)", ghost.label.c_str(), ghost.seconds,
-                 ghost.complete ? ", complete" : "");
-    } else {
-        snprintf(preview, sizeof(preview), "none yet for this map");
-    }
-    ImGui::AlignTextToFramePadding();  // line the label up with the list box next to it
-    ImGui::Text("Ghost   ");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24.0f);
-    if (ImGui::BeginCombo("##ghost", preview)) {
-        if (!interactive) ImGui::CloseCurrentPopup();  // e.g. the Esc menu closed while it was open
-        // Inside BeginCombo the "window" is the drop-down: it appears on the frame it opens,
-        // which is when the ghosts folder is scanned again.
-        std::vector<std::string> choices = trail::GhostChoices(ImGui::IsWindowAppearing());
-        int selected = trail::SelectedGhostChoice();
-        for (int i = 0; i < int(choices.size()); ++i) {
-            ImGui::PushID(i);
-            if (ImGui::Selectable(choices[i].c_str(), i == selected)) trail::SelectGhostChoice(i);
-            ImGui::PopID();
-        }
-        ImGui::EndCombo();
-    }
-    if (ghost.present && ghost.finished) {
-        ImGui::TextDisabled("%s", ghost.complete ? "         ghost has completed the mission"
-                                                 : "         ghost has finished its run");
-    } else if (ghost.present && !ghost.mapNow.empty() && ghost.mapNow != game::LevelName()) {
-        ImGui::TextDisabled("         ghost is in %s now", ghost.mapNow.c_str());
-    }
-
-    // Toggles and actions. Checkbox flips the bool it's given and returns true when clicked;
-    // we then flip the real setting.
-    bool trailShown = trail::Visible();
-    if (ImGui::Checkbox(("Trail" + KeyHint(Action::ToggleTrail) + "##trail").c_str(), &trailShown)) trail::Toggle();
-    ImGui::SameLine();
-    bool blinks = trail::BlinksVisible();
-    if (ImGui::Checkbox("Blink markers", &blinks)) trail::ToggleBlinks();
-    ImGui::SameLine();
-    if (noblind::Available()) {
-        bool noBlind = noblind::Enabled();
-        if (ImGui::Checkbox(("No-blind" + KeyHint(Action::ToggleNoBlind) + "##noblind").c_str(), &noBlind)) {
-            noblind::Toggle();
-        }
-    } else {
-        ImGui::TextDisabled("No-blind unavailable (see log)");
-    }
-    if (ImGui::Button(("New attempt" + KeyHint(Action::RestartAttempt) + "##new").c_str())) {
-        trail::NewAttempt();
-        Toast("New attempt");
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(("Export last attempt" + KeyHint(Action::ExportGhost) + "##export").c_str())) {
-        trail::ExportGhost();
-    }
-    if (noblind::Enabled()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "No-blind ON: fades get at most %.0f%% dark",
-                           noblind::MaxDarkness() * 100.0f);
-    }
-    trail::DrawLegend();
-    if (interactive) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Buttons: %s", g_click.hint);
-    } else {
-        ImGui::TextDisabled("Buttons: open the Esc menu (or [%s]), then %s", Label(Action::MovePanel), g_click.hint);
-    }
-}
-
-// Research tools for exact replays: the engine's fixed time step and the random numbers.
-void DrawDeterminismSection(bool interactive) {
-    using hotkeys::Action;
-    if (!determinism::Available()) return;
-    ImGui::SeparatorText("Determinism (research)");
-    // While inputs are recorded, these controls are locked (greyed out): changing how the game
-    // runs halfway through would make the recording useless.
-    bool locked = determinism::ControlsLocked();
-    if (locked) ImGui::TextDisabled("Locked while recording: fixed step, lockstep and reseed stay on");
-    ImGui::BeginDisabled(locked);
-
-    bool fixed = determinism::FixedStepOn();
-    if (ImGui::Checkbox(("Fixed time step" + KeyHint(Action::ToggleFixedStep) + "##fixed").c_str(), &fixed)) {
-        determinism::ToggleFixedStep();
-    }
-    ImGui::SameLine();
-    // Frame rates a fixed step can be set to (frames per game second).
-    static constexpr float kFpsChoices[] = {30.0f, 60.0f, 100.0f, 120.0f, 144.0f, 200.0f, 250.0f};
-    char current[16];
-    snprintf(current, sizeof(current), "%.0f fps", determinism::FixedStepFps());
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
-    if (ImGui::BeginCombo("##fixedfps", current)) {
-        if (!interactive) ImGui::CloseCurrentPopup();
-        for (float fps : kFpsChoices) {
-            char label[16];
-            snprintf(label, sizeof(label), "%.0f fps", fps);
-            if (ImGui::Selectable(label, fps == determinism::FixedStepFps())) determinism::SetFixedStepFps(fps);
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    bool followCap = determinism::FollowCap();
-    if (ImGui::Checkbox("Follow fps cap", &followCap)) determinism::ToggleFollowCap();
-    ImGui::Text("Engine frame %.3f ms   fixed step uses %.0f fps%s", determinism::LastDeltaMs(),
-                determinism::EffectiveFps(),
-                determinism::FollowCap() && determinism::EffectiveFps() != determinism::FixedStepFps()
-                    ? " (your fps cap)"
-                    : "");
-    bool lockstep = determinism::LockstepClock();
-    if (ImGui::Checkbox("Lockstep clock (game thread)", &lockstep)) determinism::ToggleLockstepClock();
-    ImGui::SameLine();
-    ImGui::TextDisabled(timectl::LockstepActive() ? "active" : "(works with the fixed step)");
-    if (determinism::LaunchedWithBenchmark()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "-BENCHMARK on the command line: always fixed");
-    }
-
-    determinism::RngInfo rng = determinism::Rng();
-    ImGui::Text("rand()  %u per frame on the game thread, %u on others", rng.gameCallsPerFrame,
-                rng.otherCallsPerFrame);
-    std::string lastSeed = rng.srandCalls ? " (last seed " + std::to_string(rng.lastSrandSeed) + ")" : "";
-    ImGui::Text("srand() %u call%s seen%s   -FIXEDSEED %s", rng.srandCalls, rng.srandCalls == 1 ? "" : "s",
-                lastSeed.c_str(), rng.launchedWithFixedSeed ? "yes" : "no");
-
-    bool onLoad = determinism::ReseedOnLoad();
-    if (ImGui::Checkbox("Reseed each load (start + end), trace after", &onLoad)) determinism::ToggleReseedOnLoad();
-    ImGui::SameLine();
-    if (ImGui::Button(("Now" + KeyHint(Action::ReseedTrace) + "##reseed").c_str())) determinism::ReseedAndTrace();
-    ImGui::EndDisabled();
-    if (determinism::Tracing()) {
-        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Tracing %.1f / %.0f s (seed %u): hands off",
-                           determinism::TraceSeconds(), determinism::TraceLength(), rng.seed);
-    } else if (std::string last = determinism::LastTraceFile(); !last.empty()) {
-        ImGui::TextDisabled("Last trace: traces\\%s", last.c_str());
-    }
-}
-
-// The last replay's result, in colour: green in sync, yellow random numbers drifting, red desync.
-void DrawReplayResult(const replay::ReplayStatus& s) {
-    if (s.desyncFrame >= 0) {
-        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "DESYNC from frame %d (player %.1f units off)",
-                           s.desyncFrame, s.desyncDistance);
-    } else if (s.rngDriftFrame >= 0) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
-                           "Player in sync; random numbers differ from frame %d", s.rngDriftFrame);
-    } else {
-        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "In sync");
-    }
-    if (!s.warning.empty()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Note: %s", s.warning.c_str());
-}
-
-// The "take over at the end" checkbox: a replay that reaches its last frame keeps recording your
-// own input from there ([Replay] TakeOverAtEnd sets how it starts).
-void DrawTakeOverAtEnd() {
-    bool atEnd = replay::TakeOverAtEnd();
-    if (ImGui::Checkbox("Take over at the end##takeoverend", &atEnd)) replay::ToggleTakeOverAtEnd();
-}
-
-// The Rewind button: replays the recording from its save up to a few seconds back and pauses.
-void DrawRewindButton(const char* what) {
-    char label[96];
-    snprintf(label, sizeof(label), "Rewind %s%.1f s", what, replay::RewindSeconds());
-    if (ImGui::Button((label + KeyHint(hotkeys::Action::Rewind) + "##rewind").c_str())) replay::Rewind();
-}
-
-// "Pause at frame": the next replay fast-forwards to that frame and pauses there. The panel only
-// gets the mouse, so the frame is set with a slider over the recording's length plus +-1/10 buttons.
-void DrawPauseAt(const std::string& file) {
-    bool on = replay::PauseAtOn();
-    if (ImGui::Checkbox("Fast-forward to frame##pauseat", &on)) replay::SetPauseAtOn(on);
-    if (!on) return;
-    int frames = file.empty() ? 0 : int(replay::FramesIn(file));
-    int frame = replay::PauseAtFrame();
-    if (frames > 0) frame = std::min(frame, frames - 1);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12.0f);
-    if (frames > 0) {
-        ImGui::SliderInt("##pauseatframe", &frame, 0, frames - 1);
-    } else {
-        ImGui::DragInt("##pauseatframe", &frame, 1.0f, 0, 2000000);  // length unknown
-    }
-    for (int step : {-10, -1, 1, 10}) {
-        ImGui::SameLine();
-        ImGui::PushID(step);
-        if (ImGui::SmallButton(step > 0 ? ("+" + std::to_string(step)).c_str() : std::to_string(step).c_str())) {
-            frame += step;
-        }
-        ImGui::PopID();
-    }
-    if (frames > 0) frame = std::min(frame, frames - 1);
-    replay::SetPauseAtFrame(frame);
-    ImGui::SameLine();
-    ImGui::TextDisabled("then pause");
-}
-
-// Input recording and replay (milestone 5): arm, load a save, play (or watch), stop. The files
-// are plain text in %LOCALAPPDATA%\TAShonored\replays and can be edited in any text editor.
-void DrawInputSection(bool interactive) {
-    using hotkeys::Action;
-    if (!determinism::Available()) return;
-    ImGui::SeparatorText("Input recording");
-    std::string last = replay::LastFile();
-    switch (replay::GetMode()) {
-        case replay::Mode::Idle: {
-            if (ImGui::Button(("Record from the next load" + KeyHint(Action::RecordInputs) + "##rec").c_str())) {
-                replay::ToggleRecord();
-            }
-            // The recording to replay: newest first; the folder is read again when the list opens.
-            std::vector<std::string> files = replay::Recordings(false);
-            int selected = replay::SelectedRecording();
-            const char* preview = selected < int(files.size()) ? files[selected].c_str() : "no recordings yet";
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("Replay ");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18.0f);
-            if (ImGui::BeginCombo("##recordings", preview)) {
-                if (!interactive) ImGui::CloseCurrentPopup();
-                if (ImGui::IsWindowAppearing()) files = replay::Recordings(true);
-                for (int i = 0; i < int(files.size()); ++i) {
-                    ImGui::PushID(i);
-                    if (ImGui::Selectable(files[i].c_str(), i == selected)) replay::SelectRecording(i);
-                    ImGui::PopID();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(("Replay from the next load" + KeyHint(Action::ReplayInputs) + "##play").c_str())) {
-                replay::ToggleReplay();
-            }
-            DrawPauseAt(selected < int(files.size()) ? files[selected] : std::string());
-            DrawTakeOverAtEnd();
-            if (!last.empty()) DrawRewindButton("the last recording ");
-            replay::ReplayStatus s = replay::Status();
-            if (s.finished) {
-                ImGui::TextDisabled("Last replay: %s, %u of %u frames", s.file.c_str(), s.frame + 1, s.frames);
-                DrawReplayResult(s);
-            } else if (!last.empty()) {
-                ImGui::TextDisabled("Last recording: replays\\%s (%u frames)", last.c_str(), replay::RecordedFrames());
-                if (s.takeOverFrame >= 0) {
-                    ImGui::TextDisabled("  a branch of %s, your own input from frame %d", s.file.c_str(),
-                                        s.takeOverFrame);
-                }
-            }
-            break;
-        }
-        case replay::Mode::ArmedReplay: {
-            replay::ReplayStatus s = replay::Status();
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Replay armed: load the save %s was recorded from",
-                               s.file.c_str());
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel##play")) replay::ToggleReplay();
-            if (s.pauseAt >= 0) ImGui::TextDisabled("It fast-forwards to frame %d and pauses there", s.pauseAt);
-            DrawTakeOverAtEnd();
-            break;
-        }
-        case replay::Mode::Replaying: {
-            replay::ReplayStatus s = replay::Status();
-            ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "REPLAYING frame %u of %u", s.frame, s.frames);
-            ImGui::SameLine();
-            if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##playstop").c_str())) replay::Stop();
-            ImGui::SameLine();
-            if (replay::TakeOverPending()) {
-                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "taking over at the next frame");
-            } else if (ImGui::Button(("Take over" + KeyHint(Action::TakeOver) + "##takeover").c_str())) {
-                replay::TakeOver();
-            }
-            if (s.pauseAt >= 0) {
-                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "FAST-FORWARD to frame %d, then pause", s.pauseAt);
-            }
-            DrawReplayResult(s);
-            DrawTakeOverAtEnd();
-            DrawRewindButton("");
-            ImGui::TextDisabled("Your keyboard and mouse don't reach the game while it plays");
-            ImGui::TextDisabled("Take over: hold the keys you want, then take over (paused: it starts when you step)");
-            break;
-        }
-        case replay::Mode::ArmedRecord:
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Armed: load a save, recording starts when it's loaded");
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel##rec")) replay::ToggleRecord();
-            break;
-        case replay::Mode::Recording: {
-            uint32_t frames = replay::RecordedFrames();
-            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "RECORDING frame %u (%.1f s)", frames,
-                               frames / std::max(1.0f, determinism::EffectiveFps()));
-            ImGui::SameLine();
-            if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##recstop").c_str())) replay::Stop();
-            ImGui::SameLine();
-            DrawRewindButton("");
-            ImGui::TextDisabled("replays\\%s, ends by itself at the next loading screen", last.c_str());
-            if (replay::ReplayStatus s = replay::Status(); s.takeOverFrame >= 0) {
-                ImGui::TextDisabled("Branch of %s: replayed up to frame %d, your own input from there",
-                                    s.file.c_str(), s.takeOverFrame);
-            }
-            break;
-        }
-    }
 }
 
 // Always visible, even with the panel hidden, so footage recorded with the tool
@@ -717,7 +265,40 @@ void FeedMouse(const D3DSURFACE_DESC& backBuffer, bool interactive) {
     float x = float(cursor.x) * float(backBuffer.Width) / float(client.right);
     float y = float(cursor.y) * float(backBuffer.Height) / float(client.bottom);
     io.AddMousePosEvent(x, y);
-    io.AddMouseButtonEvent(ImGuiMouseButton_Left, (GetAsyncKeyState(g_click.vk) & 0x8000) != 0);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, (GetAsyncKeyState(ClickButtonVk()) & 0x8000) != 0);
+}
+
+// The line at the top of the panel: game version, frame rate, map, speed, recording state.
+void DrawStatusLine() {
+    double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
+    double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
+    char fps[48];
+    if (std::fabs(gameFps - realFps) > 2.0) {  // slow motion: the game sees more frames than you do
+        snprintf(fps, sizeof(fps), "%.0f fps (real %.0f)", gameFps, realFps);
+    } else {
+        snprintf(fps, sizeof(fps), "%.0f fps", realFps);
+    }
+    char speed[48];
+    if (timectl::IsPaused()) {
+        snprintf(speed, sizeof(speed), "PAUSED (%.0f%% on resume)", timectl::Speed() * 100.0);
+    } else {
+        snprintf(speed, sizeof(speed), "%.0f%%", timectl::Speed() * 100.0);
+    }
+    std::string level = game::LevelName();
+    ImGui::Text("%s   %s   %s   %s", game::VersionName(), fps, level.empty() ? "no map" : level.c_str(), speed);
+    const char* mode = nullptr;
+    ImVec4 color = panel::kWarn;
+    switch (replay::GetMode()) {
+        case replay::Mode::Recording: mode = "REC", color = panel::kBad; break;
+        case replay::Mode::ArmedRecord: mode = "REC ARMED"; break;
+        case replay::Mode::Replaying: mode = "REPLAY", color = panel::kInfo; break;
+        case replay::Mode::ArmedReplay: mode = "REPLAY ARMED"; break;
+        default: break;
+    }
+    if (mode) {
+        ImGui::SameLine();
+        ImGui::TextColored(color, "  %s", mode);
+    }
 }
 
 void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
@@ -729,57 +310,41 @@ void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
     ImGui::SetNextWindowBgAlpha(0.65f);
     if (ImGui::Begin("TAShonored", nullptr, flags)) {
         if (layout) {
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "INTERACT MODE: %s the buttons, drag the panel",
-                               g_click.hint);
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "(easiest in the game's Esc menu)  [%s] done",
-                               hotkeys::Label(hotkeys::Action::MovePanel));
-            ImGui::Separator();
+            ImGui::TextColored(panel::kWarn, "INTERACT MODE: %s the buttons, drag the panel   [%s] done",
+                               ClickButtonHint(), hotkeys::Label(hotkeys::Action::MovePanel).c_str());
         }
-        double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
-        double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
-        ImGui::Text("Game %s   %.0f fps game / %.0f fps real   (overlay %.2f ms)", game::VersionName(), gameFps,
-                    realFps, g_overlayMs);
-        if (std::string level = game::LevelName(); !level.empty()) ImGui::Text("Map    %s", level.c_str());
-        if (timectl::IsPaused()) {
-            ImGui::Text("Time   PAUSED (speed %.0f%% on resume)", timectl::Speed() * 100.0);
-        } else {
-            ImGui::Text("Time   speed %.0f%%", timectl::Speed() * 100.0);
-        }
-
+        DrawStatusLine();
         if (game::GetVersion() == game::Version::Unknown) {
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "Unsupported Dishonored.exe (image size 0x%08X)",
                                game::ImageSize());
             ImGui::TextUnformatted("Readouts need patch 1.2. The overlay itself works.");
-        } else {
-            if (!p.valid) {
-                ImGui::TextDisabled("No player (menu / loading)");
-            } else {
-                // Unreal Engine is Z-up, so "horizontal" speed is the X/Y part of velocity.
-                float horizontal = std::sqrt(p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y);
-                float total = std::sqrt(horizontal * horizontal + p.velocity.z * p.velocity.z);
-
-                ImGui::SeparatorText("Movement");
-                ImGui::Text("Pos   %10.2f %10.2f %10.2f", p.position.x, p.position.y, p.position.z);
-                ImGui::Text("Vel   %10.2f %10.2f %10.2f", p.velocity.x, p.velocity.y, p.velocity.z);
-                ImGui::Text("Speed %10.1f   horizontal %8.1f", total, horizontal);
-
-                ImGui::Text("Health %d", p.health);
-
-                ImGui::SeparatorText("Mana");
-                DrawManaSection(p);
+        } else if (ImGui::BeginTabBar("##tabs")) {
+            // ImGui doesn't remember the selected tab between sessions, so we do ([Panel] Tab):
+            // on the first frame the saved tab is selected, after that every change is saved.
+            static bool first = true;
+            static constexpr const char* kTabs[] = {"Practice", "TAS", "Settings"};
+            for (int i = 0; i < 3; ++i) {
+                ImGuiTabItemFlags tabFlags = first && i == panel::Opts().tab ? ImGuiTabItemFlags_SetSelected : 0;
+                if (!ImGui::BeginTabItem(kTabs[i], nullptr, tabFlags)) continue;
+                if (!first && i != panel::Opts().tab) panel::SetTab(i);
+                if (i == 0) {
+                    panel::DrawPracticeTab(p, interactive);
+                } else if (i == 1) {
+                    panel::DrawTasTab(interactive);
+                } else {
+                    double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
+                    double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
+                    panel::DrawSettingsTab(interactive, {gameFps, realFps, g_overlayMs});
+                }
+                ImGui::EndTabItem();
             }
-            DrawPracticeSection(interactive);
-            DrawDeterminismSection(interactive);
-            DrawInputSection(interactive);
+            first = false;
+            ImGui::EndTabBar();
         }
-        ImGui::Separator();
-        using hotkeys::Action;
-        using hotkeys::Label;
-        ImGui::TextDisabled("[%s/%s] speed  [%s] 100%%  [%s] pause  [%s] step", Label(Action::Faster),
-                            Label(Action::Slower), Label(Action::ResetSpeed), Label(Action::Pause),
-                            Label(Action::Step));
-        ImGui::TextDisabled("[%s] hide  [%s] interact  [%s] unload", Label(Action::TogglePanel),
-                            Label(Action::MovePanel), Label(Action::Unload));
+        if (!interactive) {
+            ImGui::TextDisabled("To click: open the Esc menu (or [%s]), then %s",
+                                hotkeys::Label(hotkeys::Action::MovePanel).c_str(), ClickButtonHint());
+        }
     }
     ImGui::End();
 }
@@ -805,7 +370,7 @@ void RenderFrame(IDirect3DDevice9* device) {
     // Read the player once per frame; the history keeps recording while the panel is hidden.
     game::PlayerSnapshot player;
     if (game::GetVersion() != game::Version::Unknown) player = game::ReadPlayer();
-    RecordHistory(player);
+    panel::RecordManaHistory(player, NowSeconds());
     std::string level = game::LevelName();
     trail::Update(player, level,
                   {.loading = game::IsLoading(), .pauseMenu = pauseMenu, .missionStats = game::IsMissionStatsOpen()},
@@ -884,7 +449,16 @@ HWND GameWindow() { return g_window; }
 void TogglePanel() { g_panelVisible = !g_panelVisible; }
 
 bool InteractModeOn() { return g_layoutMode; }
-int ClickButtonVk() { return g_click.vk; }
+int ClickButtonVk() { return kClickButtons[g_click.load()].vk; }
+const char* ClickButtonHint() { return kClickButtons[g_click.load()].hint; }
+int ClickButtonCount() { return kClickButtonCount; }
+const char* ClickButtonName(int index) { return kClickButtons[index].label; }
+int ClickButtonIndex() { return g_click; }
+void SetClickButton(int index) {
+    if (index < 0 || index >= kClickButtonCount) return;
+    g_click = index;
+    settings::SetString(L"Panel", L"ClickButton", kClickButtons[index].name);
+}
 
 void ToggleLayoutMode() {
     g_layoutMode = !g_layoutMode;

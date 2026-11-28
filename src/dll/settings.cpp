@@ -21,7 +21,8 @@ void Init() {
     if (GetFileAttributesW(Path().c_str()) != INVALID_FILE_ATTRIBUTES) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, Path().c_str(), L"w") || !f) return;
-    fputs("; TAShonored settings. Changes apply the next time TAShonored is loaded.\n"
+    fputs("; TAShonored settings. Most can also be changed in the panel's Settings tab, which saves\n"
+          "; them here. Changes made in this file apply the next time TAShonored is loaded.\n"
           ";\n"
           "; [Hotkeys] keys: A-Z, 0-9, F1-F24, Insert, Delete, Home, End, PageUp, PageDown, Pause,\n"
           ";   ScrollLock, Up, Down, Left, Right, Space, Tab, Backspace, Enter, Numpad0-9, NumpadAdd,\n"
@@ -61,5 +62,33 @@ float GetFloat(const wchar_t* section, const wchar_t* key, float defaultValue) {
     float result = wcstof(value.c_str(), &end);
     return end == value.c_str() ? defaultValue : result;
 }
+
+bool GetBool(const wchar_t* section, const wchar_t* key, bool defaultValue) {
+    std::wstring value = GetString(section, key, defaultValue ? L"1" : L"0");
+    wchar_t* end = nullptr;
+    float number = wcstof(value.c_str(), &end);  // older versions wrote booleans as "1.00"
+    return end == value.c_str() ? defaultValue : number != 0.0f;
+}
+
+int GetInt(const wchar_t* section, const wchar_t* key, int defaultValue) {
+    std::wstring value = GetString(section, key, std::to_wstring(defaultValue).c_str());
+    wchar_t* end = nullptr;
+    long result = wcstol(value.c_str(), &end, 10);
+    return end == value.c_str() ? defaultValue : int(result);
+}
+
+void SetString(const wchar_t* section, const wchar_t* key, const std::wstring& value) {
+    WritePrivateProfileStringW(section, key, value.c_str(), Path().c_str());
+}
+
+void SetFloat(const wchar_t* section, const wchar_t* key, float value) {
+    wchar_t text[32];
+    swprintf_s(text, L"%.2f", value);
+    SetString(section, key, text);
+}
+
+void SetBool(const wchar_t* section, const wchar_t* key, bool value) { SetString(section, key, value ? L"1" : L"0"); }
+
+void SetInt(const wchar_t* section, const wchar_t* key, int value) { SetString(section, key, std::to_wstring(value)); }
 
 }  // namespace tas::settings

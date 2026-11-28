@@ -57,6 +57,7 @@ void Stop();
 // rewinds the last recording from its end.
 void Rewind();
 float RewindSeconds();
+void SetRewindSeconds(float seconds);  // saved
 // A replay started from the panel can also fast-forward to a frame and pause there.
 bool PauseAtOn();
 void SetPauseAtOn(bool on);
@@ -66,7 +67,7 @@ uint32_t FramesIn(const std::string& file);  // a recording's length (from its e
 void TakeOver();          // replaying -> recording from the next frame (with your own input)
 bool TakeOverPending();   // asked for, waiting for the next frame (e.g. while paused)
 bool TakeOverAtEnd();     // a replay that reaches its last frame takes over by itself
-void ToggleTakeOverAtEnd();
+void ToggleTakeOverAtEnd();  // saved
 std::string LastFile();    // the last recording's file name (the folder is %LOCALAPPDATA%\TAShonored\replays)
 uint32_t RecordedFrames();  // frames so far in the current (or last) recording
 // The recordings in the replays folder, newest first. `rescan` reads the folder again.

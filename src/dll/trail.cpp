@@ -166,8 +166,10 @@ game::Vec3 g_previousFeet{};
 Blink g_blink{};                  // the blink in progress
 game::Vec3 g_blinkOrigin{};       // the game's m_OriginalActorLocation when it started (for the log)
 
+// Display toggles and settings ([Trail] in settings.ini, read by LoadSettings, saved on change).
 std::atomic<bool> g_visible{true};
 std::atomic<bool> g_showBlinks{true};
+std::atomic<bool> g_pauseWithMenu{true};  // run time stops while the Esc menu is open
 std::atomic<bool> g_newAttemptRequested{false};
 std::atomic<bool> g_freshRequested{false};
 std::atomic<bool> g_exportRequested{false};
@@ -677,17 +679,10 @@ ImVec4 TextColor(ImU32 color) {
 }  // namespace
 
 void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens& screens, double gameSeconds) {
-    static bool settingsRead = false;
-    static bool pauseWithMenu = true;
-    if (!settingsRead) {
-        settingsRead = true;
-        pauseWithMenu = settings::GetFloat(L"Trail", L"PauseWithMenu", 1.0f) != 0.0f;
-        g_showBlinks = settings::GetFloat(L"Trail", L"ShowBlinks", 1.0f) != 0.0f;
-    }
     double dt = g_lastGameSeconds < 0.0 ? 0.0 : gameSeconds - g_lastGameSeconds;
     g_lastGameSeconds = gameSeconds;
     if (dt < 0.0 || dt > 1.0) dt = 0.0;  // ignore odd jumps (e.g. after unloading slow motion)
-    if (screens.pauseMenu && pauseWithMenu) dt = 0.0;  // the game is paused: so is run time
+    if (screens.pauseMenu && g_pauseWithMenu) dt = 0.0;  // the game is paused: so is run time
 
     // Save file activity since the last frame. A save written between attempts (e.g. an
     // autosave while the next mission loads) counts as made at the start of the next one.
@@ -823,10 +818,27 @@ void NewAttempt() { g_newAttemptRequested = true; }
 void StartFresh() { g_freshRequested = true; }
 void ExportGhost() { g_exportRequested = true; }
 void NextGhost() { g_nextGhostRequested = true; }
-void Toggle() { g_visible = !g_visible; }
-void ToggleBlinks() { g_showBlinks = !g_showBlinks; }
+void LoadSettings() {
+    g_visible = settings::GetBool(L"Trail", L"Show", true);
+    g_showBlinks = settings::GetBool(L"Trail", L"ShowBlinks", true);
+    g_pauseWithMenu = settings::GetBool(L"Trail", L"PauseWithMenu", true);
+}
+// The toggles remember their state for the next time TAShonored is loaded.
+void Toggle() {
+    g_visible = !g_visible;
+    settings::SetBool(L"Trail", L"Show", g_visible);
+}
+void ToggleBlinks() {
+    g_showBlinks = !g_showBlinks;
+    settings::SetBool(L"Trail", L"ShowBlinks", g_showBlinks);
+}
 bool Visible() { return g_visible; }
 bool BlinksVisible() { return g_showBlinks; }
+bool PauseWithMenu() { return g_pauseWithMenu; }
+void SetPauseWithMenu(bool on) {
+    g_pauseWithMenu = on;
+    settings::SetBool(L"Trail", L"PauseWithMenu", on);
+}
 std::string LastSplit() { return g_lastSplit; }
 
 std::vector<std::string> GhostChoices(bool rescan) {
@@ -837,7 +849,7 @@ int SelectedGhostChoice() { return CurrentChoice(); }
 void SelectGhostChoice(int index) { Choose(index); }
 
 void DrawLegend() {
-    ImGui::TextDisabled("         blink");
+    ImGui::TextDisabled("blink");
     ImGui::SameLine();
     ImGui::TextColored(TextColor(kTakeoffColor), "takeoff");
     ImGui::SameLine();

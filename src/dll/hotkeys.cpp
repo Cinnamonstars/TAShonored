@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cwctype>
 #include <string>
 
@@ -18,13 +19,13 @@
 namespace tas::hotkeys {
 namespace {
 
-// A key plus the modifiers that must be held. A binding without Ctrl only fires
-// while Ctrl is *not* held, so "End" and "Ctrl+End" can do different things.
-struct Binding {
-    int vk = 0;
-    bool ctrl = false, shift = false, alt = false;
-    std::string label;  // shown in the overlay
-};
+// A binding is a key plus the modifiers that must be held, packed into one number so three
+// threads can read it without a lock (the hotkey thread polls it, the panel shows it, the game
+// thread asks which keys are ours) while the Settings tab changes it:
+//   bits 0-7 = virtual key code (0 = no key), bit 8 = Ctrl, bit 9 = Shift, bit 10 = Alt.
+constexpr uint32_t kCtrl = 1u << 8, kShift = 1u << 9, kAlt = 1u << 10;
+uint32_t VirtualKey(uint32_t key) { return key & 0xFF; }
+int ModifierCount(uint32_t key) { return int((key & kCtrl) != 0) + int((key & kShift) != 0) + int((key & kAlt) != 0); }
 
 // Turns "key is held" into "key was just pressed", and optionally repeats while held.
 struct KeyState {
@@ -54,29 +55,71 @@ struct KeyState {
 struct ActionInfo {
     const wchar_t* name;  // key in settings.ini
     const wchar_t* defaultKey;
+    const char* description;  // shown in the Settings tab
 };
 
 // Same order as the Action enum. An empty default = no key: those actions are buttons in the
-// panel, and can still be given a key in settings.ini.
+// panel, and can still be given a key.
 constexpr ActionInfo kActions[] = {
-    {L"TogglePanel", L"Insert"},     {L"MovePanel", L"Ctrl+Insert"},  {L"Faster", L"PageUp"},
-    {L"Slower", L"PageDown"},        {L"ResetSpeed", L"Home"},        {L"Pause", L"End"},
-    {L"Step", L"Delete"},            {L"SavePosition", L"F7"},        {L"LoadPosition", L"F8"},
-    {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
-    {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"ToggleFixedStep", L""},
-    {L"ReseedTrace", L""},           {L"RecordInputs", L""},          {L"ReplayInputs", L""},
-    {L"StopInputs", L""},            {L"TakeOver", L""},            {L"Rewind", L""},
-    {L"Unload", L"Ctrl+End"},
+    {L"TogglePanel", L"Insert", "Show / hide the panel"},
+    {L"MovePanel", L"Ctrl+Insert", "Interact mode (click and drag the panel)"},
+    {L"Faster", L"PageUp", "Faster (up to 100%)"},
+    {L"Slower", L"PageDown", "Slower (50, 25, 10, 5, 2%)"},
+    {L"ResetSpeed", L"Home", "Back to 100% speed"},
+    {L"Pause", L"End", "Pause / resume"},
+    {L"Step", L"Delete", "Step one frame while paused (hold = repeat)"},
+    {L"SavePosition", L"F7", "Save position"},
+    {L"LoadPosition", L"F8", "Load position"},
+    {L"ToggleTrail", L"", "Show / hide the trail"},
+    {L"ToggleNoBlind", L"", "No-blind on / off"},
+    {L"ExportGhost", L"", "Export the last attempt as a ghost"},
+    {L"ImportGhost", L"", "Next ghost choice"},
+    {L"RestartAttempt", L"", "New attempt"},
+    {L"ToggleFixedStep", L"", "Fixed time step on / off"},
+    {L"ReseedTrace", L"", "Reseed random numbers now"},
+    {L"RecordInputs", L"", "Record from the next load / stop"},
+    {L"ReplayInputs", L"", "Replay from the next load / stop"},
+    {L"StopInputs", L"", "Stop recording or replaying"},
+    {L"TakeOver", L"", "Take over a replay"},
+    {L"Rewind", L"", "Rewind"},
+    {L"Unload", L"Ctrl+End", "Unload TAShonored"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
 
-Binding g_bindings[size_t(Action::Count)];
-KeyState g_states[size_t(Action::Count)];
+std::atomic<uint32_t> g_keys[size_t(Action::Count)];
+std::atomic<uint32_t> g_generation{0};
+KeyState g_states[size_t(Action::Count)];  // hotkey thread only
+
+// Rebinding: the panel sets g_capture, the hotkey thread does the rest.
+std::atomic<int> g_capture{-1};
+int g_captureSeen = -1;            // hotkey thread: the capture the last Poll worked on
+bool g_captureWasDown[256] = {};   // hotkey thread
+bool g_nameable[256] = {};         // keys that have a name (filled by LoadSettings)
 
 std::wstring Lower(std::wstring s) {
     for (auto& c : s) c = wchar_t(std::towlower(c));
     return s;
 }
+
+// Key names as written in settings.ini and shown in the panel. The first spelling is the one
+// shown; the others are also accepted when reading.
+struct Named {
+    const wchar_t* name;
+    int vk;
+};
+constexpr Named kNames[] = {
+    {L"Insert", VK_INSERT}, {L"Delete", VK_DELETE}, {L"Del", VK_DELETE}, {L"Home", VK_HOME},
+    {L"End", VK_END}, {L"PageUp", VK_PRIOR}, {L"PgUp", VK_PRIOR}, {L"PageDown", VK_NEXT},
+    {L"PgDn", VK_NEXT}, {L"Pause", VK_PAUSE}, {L"ScrollLock", VK_SCROLL}, {L"Up", VK_UP},
+    {L"Down", VK_DOWN}, {L"Left", VK_LEFT}, {L"Right", VK_RIGHT}, {L"Space", VK_SPACE},
+    {L"Tab", VK_TAB}, {L"Backspace", VK_BACK}, {L"Enter", VK_RETURN},
+    {L"NumpadAdd", VK_ADD}, {L"NumpadSubtract", VK_SUBTRACT}, {L"NumpadMultiply", VK_MULTIPLY},
+    {L"NumpadDivide", VK_DIVIDE}, {L"NumpadDecimal", VK_DECIMAL},
+    {L"Comma", VK_OEM_COMMA}, {L"Period", VK_OEM_PERIOD}, {L"Minus", VK_OEM_MINUS},
+    {L"Equals", VK_OEM_PLUS}, {L"Semicolon", VK_OEM_1}, {L"Slash", VK_OEM_2}, {L"Backtick", VK_OEM_3},
+    {L"LeftBracket", VK_OEM_4}, {L"Backslash", VK_OEM_5}, {L"RightBracket", VK_OEM_6},
+    {L"Quote", VK_OEM_7}, {L"MouseMiddle", VK_MBUTTON}, {L"Mouse4", VK_XBUTTON1}, {L"Mouse5", VK_XBUTTON2},
+};
 
 int VirtualKeyFromName(const std::wstring& rawName) {
     std::wstring n = Lower(rawName);
@@ -87,37 +130,41 @@ int VirtualKeyFromName(const std::wstring& rawName) {
         if (f >= 1 && f <= 24) return VK_F1 + f - 1;
     }
     if (n.rfind(L"numpad", 0) == 0 && n.size() == 7 && iswdigit(n[6])) return VK_NUMPAD0 + (n[6] - L'0');
-    struct Named {
-        const wchar_t* name;
-        int vk;
-    };
-    static const Named kNames[] = {
-        {L"insert", VK_INSERT}, {L"delete", VK_DELETE}, {L"del", VK_DELETE}, {L"home", VK_HOME},
-        {L"end", VK_END}, {L"pageup", VK_PRIOR}, {L"pgup", VK_PRIOR}, {L"pagedown", VK_NEXT},
-        {L"pgdn", VK_NEXT}, {L"pause", VK_PAUSE}, {L"scrolllock", VK_SCROLL}, {L"up", VK_UP},
-        {L"down", VK_DOWN}, {L"left", VK_LEFT}, {L"right", VK_RIGHT}, {L"space", VK_SPACE},
-        {L"tab", VK_TAB}, {L"backspace", VK_BACK}, {L"enter", VK_RETURN},
-        {L"numpadadd", VK_ADD}, {L"numpadsubtract", VK_SUBTRACT}, {L"numpadmultiply", VK_MULTIPLY},
-        {L"numpaddivide", VK_DIVIDE}, {L"numpaddecimal", VK_DECIMAL},
-        {L"comma", VK_OEM_COMMA}, {L"period", VK_OEM_PERIOD}, {L"minus", VK_OEM_MINUS},
-        {L"equals", VK_OEM_PLUS}, {L"semicolon", VK_OEM_1}, {L"slash", VK_OEM_2}, {L"backtick", VK_OEM_3},
-        {L"leftbracket", VK_OEM_4}, {L"backslash", VK_OEM_5}, {L"rightbracket", VK_OEM_6},
-        {L"quote", VK_OEM_7}, {L"mousemiddle", VK_MBUTTON}, {L"mouse4", VK_XBUTTON1}, {L"mouse5", VK_XBUTTON2},
-    };
     for (const auto& entry : kNames) {
-        if (n == entry.name) return entry.vk;
+        if (n == Lower(entry.name)) return entry.vk;
     }
     return 0;
 }
 
+// The other way round: the name of a virtual key, or "" if it has none.
+std::wstring NameOfVirtualKey(int vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::wstring(1, wchar_t(vk));
+    if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return L"Numpad" + std::to_wstring(vk - VK_NUMPAD0);
+    for (const auto& entry : kNames) {
+        if (entry.vk == vk) return entry.name;
+    }
+    return {};
+}
+
+// "Ctrl+Shift+F7"; "" for no key.
+std::wstring KeyText(uint32_t key) {
+    if (!VirtualKey(key)) return {};
+    std::wstring text;
+    if (key & kCtrl) text += L"Ctrl+";
+    if (key & kShift) text += L"Shift+";
+    if (key & kAlt) text += L"Alt+";
+    return text + NameOfVirtualKey(int(VirtualKey(key)));
+}
+
 // Parses "Ctrl+Shift+F7" style text. Empty or "None" = no key. Returns false if the key name
 // is unknown.
-bool Parse(const std::wstring& text, Binding& out) {
-    Binding b;
+bool Parse(const std::wstring& text, uint32_t& out) {
     if (text.empty() || Lower(text) == L"none") {
-        out = b;  // vk 0: never fires
+        out = 0;  // never fires
         return true;
     }
+    uint32_t key = 0;
     size_t start = 0;
     while (start <= text.size()) {
         size_t plus = text.find(L'+', start);
@@ -127,38 +174,80 @@ bool Parse(const std::wstring& text, Binding& out) {
         while (!part.empty() && part.back() == L' ') part.pop_back();
         std::wstring lower = Lower(part);
         if (lower == L"ctrl" || lower == L"control") {
-            b.ctrl = true;
+            key |= kCtrl;
         } else if (lower == L"shift") {
-            b.shift = true;
+            key |= kShift;
         } else if (lower == L"alt") {
-            b.alt = true;
+            key |= kAlt;
         } else if (!part.empty()) {
-            b.vk = VirtualKeyFromName(part);
-            if (!b.vk) return false;
+            int vk = VirtualKeyFromName(part);
+            if (!vk) return false;
+            key = (key & ~0xFFu) | uint32_t(vk);
         }
         if (plus == std::wstring::npos) break;
         start = plus + 1;
     }
-    if (!b.vk) return false;
-    for (wchar_t c : text) {
-        if (c != L' ') b.label.push_back(static_cast<char>(c));  // key names are ASCII
-    }
-    out = b;
+    if (!VirtualKey(key)) return false;
+    out = key;
     return true;
 }
 
 bool IsKeyDown(int virtualKey) { return (GetAsyncKeyState(virtualKey) & 0x8000) != 0; }
 
+void SetKey(size_t action, uint32_t key) {
+    g_keys[action] = key;
+    ++g_generation;
+    settings::SetString(L"Hotkeys", kActions[action].name, KeyText(key));
+}
+
+// While a key is being captured for the Settings tab (hotkey thread). Returns true while
+// capturing: no hotkeys fire then.
+bool TickCapture(bool focused, bool ctrl, bool shift, bool alt) {
+    int action = g_capture.load();
+    if (action < 0) {
+        g_captureSeen = -1;
+        return false;
+    }
+    // On the first poll of a capture, keys already held (e.g. the click on "Set") don't count.
+    bool fresh = action != g_captureSeen;
+    g_captureSeen = action;
+    for (int vk = 1; vk < 256; ++vk) {
+        if (!g_nameable[vk] && vk != VK_ESCAPE) continue;
+        bool down = focused && IsKeyDown(vk);
+        bool pressed = down && !g_captureWasDown[vk] && !fresh;
+        g_captureWasDown[vk] = down;
+        if (!pressed) continue;
+
+        if (vk == VK_ESCAPE) {
+            overlay::Toast("Key not changed");
+        } else {
+            uint32_t key = uint32_t(vk) | (ctrl ? kCtrl : 0) | (shift ? kShift : 0) | (alt ? kAlt : 0);
+            SetKey(size_t(action), key);
+            std::string message = std::string(kActions[action].description) + ": " + Label(Action(action));
+            overlay::Toast(message.c_str());
+            LOG("Hotkey %ls set to %ls", kActions[action].name, KeyText(key).c_str());
+        }
+        // The key is still held: it mustn't fire an action when the capture ends.
+        for (KeyState& s : g_states) s.wasDown = true;
+        g_capture.compare_exchange_strong(action, -1);
+        return true;
+    }
+    return true;
+}
+
 }  // namespace
 
 void LoadSettings() {
+    for (int vk = 1; vk < 256; ++vk) g_nameable[vk] = !NameOfVirtualKey(vk).empty();
     for (size_t i = 0; i < size_t(Action::Count); ++i) {
         const ActionInfo& a = kActions[i];
         std::wstring text = settings::GetString(L"Hotkeys", a.name, a.defaultKey);
-        if (!Parse(text, g_bindings[i])) {
+        uint32_t key = 0;
+        if (!Parse(text, key)) {
             LOG("settings.ini: unknown key '%ls' for %ls, using %ls", text.c_str(), a.name, a.defaultKey);
-            Parse(a.defaultKey, g_bindings[i]);
+            Parse(a.defaultKey, key);
         }
+        g_keys[i] = key;
     }
     LOG("Hotkeys loaded");
 }
@@ -169,21 +258,26 @@ void Poll() {
     bool focused = game && GetForegroundWindow() == game;
     bool ctrl = IsKeyDown(VK_CONTROL), shift = IsKeyDown(VK_SHIFT), alt = IsKeyDown(VK_MENU);
     double now = timectl::RealSeconds();
+    if (TickCapture(focused, ctrl, shift, alt)) return;
 
     // A binding needs the modifiers it names; other held modifiers don't matter, since Shift and
     // Ctrl are also game keys (sprint, block). Only when two bindings share a key (End and Ctrl+End)
     // does the one naming more of the held modifiers win.
-    auto matches = [&](const Binding& b) {
-        return b.vk && (!b.ctrl || ctrl) && (!b.shift || shift) && (!b.alt || alt);
+    uint32_t keys[size_t(Action::Count)];
+    for (size_t i = 0; i < size_t(Action::Count); ++i) keys[i] = g_keys[i].load(std::memory_order_relaxed);
+    auto matches = [&](uint32_t key) {
+        return VirtualKey(key) && (!(key & kCtrl) || ctrl) && (!(key & kShift) || shift) && (!(key & kAlt) || alt);
     };
-    auto modifierCount = [](const Binding& b) { return int(b.ctrl) + int(b.shift) + int(b.alt); };
 
     for (size_t i = 0; i < size_t(Action::Count); ++i) {
-        const Binding& b = g_bindings[i];
-        bool down = focused && matches(b) && IsKeyDown(b.vk);
+        uint32_t key = keys[i];
+        bool down = focused && matches(key) && IsKeyDown(int(VirtualKey(key)));
         for (size_t j = 0; down && j < size_t(Action::Count); ++j) {
-            const Binding& other = g_bindings[j];
-            if (j != i && other.vk == b.vk && matches(other) && modifierCount(other) > modifierCount(b)) down = false;
+            uint32_t other = keys[j];
+            if (j != i && VirtualKey(other) == VirtualKey(key) && matches(other) &&
+                ModifierCount(other) > ModifierCount(key)) {
+                down = false;
+            }
         }
         auto action = Action(i);
         bool fire = action == Action::Step ? g_states[i].PressedOrRepeat(down, now, 0.4, 0.08)  // ~12 frames/s
@@ -227,14 +321,39 @@ void Poll() {
     }
 }
 
-const char* Label(Action action) { return g_bindings[size_t(action)].label.c_str(); }
+std::string Label(Action action) {
+    std::string label;
+    for (wchar_t c : KeyText(g_keys[size_t(action)].load(std::memory_order_relaxed))) {
+        label.push_back(static_cast<char>(c));  // key names are ASCII
+    }
+    return label;
+}
+
+const char* Description(Action action) { return kActions[size_t(action)].description; }
 
 std::vector<int> BoundVirtualKeys() {
     std::vector<int> keys;
-    for (const Binding& b : g_bindings) {
-        if (b.vk) keys.push_back(b.vk);
+    for (const auto& k : g_keys) {
+        if (uint32_t vk = VirtualKey(k.load(std::memory_order_relaxed))) keys.push_back(int(vk));
     }
     return keys;
+}
+
+uint32_t Generation() { return g_generation; }
+
+void StartCapture(Action action) { g_capture = int(action); }
+void CancelCapture() { g_capture = -1; }
+int Capturing() { return g_capture; }
+
+void Clear(Action action) { SetKey(size_t(action), 0); }
+
+bool Conflicts(Action action) {
+    uint32_t key = g_keys[size_t(action)];
+    if (!VirtualKey(key)) return false;
+    for (size_t j = 0; j < size_t(Action::Count); ++j) {
+        if (j != size_t(action) && g_keys[j] == key) return true;
+    }
+    return false;
 }
 
 }  // namespace tas::hotkeys

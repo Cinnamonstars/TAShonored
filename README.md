@@ -79,20 +79,27 @@ regen just 20 in total.
    | F7 / F8 | save / load position (position, velocity, view, health, mana and regen state) |
    | Ctrl+End | unload TAShonored |
 
-   All keys can be changed in `%LOCALAPPDATA%\TAShonored\settings.ini` (created on first load;
-   changes apply the next time TAShonored is loaded).
+   Every key can be changed in the panel's **Settings** tab (or in
+   `%LOCALAPPDATA%\TAShonored\settings.ini`), and every panel button can get a key there too.
 
-4. Panel buttons: trail on/off, blink markers on/off, no-blind (see through fade-to-black for
-   blind tricks), new attempt, export your last attempt to a file (`ghosts\` folder; on the stats
-   screen, the mission you just completed), and the ghost list. The panel is clickable while the
-   game's Esc menu is open, or in interact mode (Ctrl+Insert). Click with the **right mouse
-   button**. You can change it with `ClickButton` under `[Panel]` in settings.ini (Left, Right,
-   Middle, Mouse4, Mouse5). The game sees the click too, so with Left, the Esc menu item under
-   the panel gets clicked as well. The trail and the blink markers have separate toggles, so you
-   can show only the blinks. These actions can also get keys in settings.ini (`ToggleTrail`,
-   `ToggleNoBlind`, `ExportGhost`, `ImportGhost` = next ghost, `RestartAttempt`).
+4. The panel has three tabs. It's clickable while the game's Esc menu is open, or in interact
+   mode (Ctrl+Insert). Click with the **right mouse button** (changeable in Settings → Panel; the
+   game sees the click too, so with Left, the Esc menu item under the panel gets clicked as well).
+   - **Practice:** speed, health and mana (with how many blinks you have and when regen brings
+     the next one), position save/load, the attempt and its ghost, and toggles for the trail,
+     blink markers and no-blind (see through fade-to-black for blind tricks). *New attempt*, and
+     *Export last attempt* to a ghost file (`ghosts\` folder; on the stats screen, the mission you
+     just completed). Hover over *Trail* for what the colors mean.
+   - **TAS:** input recording and replay (below).
+   - **Settings:** hotkeys (click *Set*, then press the key), what the panel shows (position and
+     velocity numbers, the mana graph), the no-blind darkness, the rewind length, and developer
+     readouts. Changes apply at once and are saved.
 
-5. Input recording (game patch 1.2), in the panel's **Input recording** section:
+   | Practice | TAS | Settings |
+   |---|---|---|
+   | ![Practice tab](docs/panel-practice.png) | ![TAS tab](docs/panel-tas.png) | ![Settings tab](docs/panel-settings.png) |
+
+5. Input recording (game patch 1.2), in the panel's **TAS** tab:
    - **Record:** click *Record from the next load*, then load a save (a quicksave works). Recording
      starts when the level is loaded and ends with *Stop* or at the next loading screen. Files go
      to `%LOCALAPPDATA%\TAShonored\replays\`.
@@ -107,8 +114,8 @@ regen just 20 in total.
      its last frame keeps recording your input.
    - **Rewind:** while recording or replaying (or afterwards, for your last recording), press
      *Rewind*. It stops, makes the game quickload, replays the recording from its start as fast as
-     your PC can draw, and pauses 2 s of game time before where you were (`RewindSeconds` under
-     `[Replay]` in settings.ini). Then take over as above. The recording must have started from
+     your PC can draw, and pauses 2 s of game time before where you were (changeable in Settings →
+     TAS). Then take over as above. The recording must have started from
      your current quicksave; if not, the replay says so and is out of sync from the start. You
      still dismiss the loading screen with a key, as usual.
    - **Fast-forward to frame:** check it next to *Replay* and pick a frame. The replay
@@ -116,9 +123,8 @@ regen just 20 in total.
    - While paused during recording or replay, the panel doesn't react to clicks (no frames are
      drawn). Use the hotkeys, or hold the click while you advance a frame.
    - While recording or replaying, the game runs on a fixed time step at your fps cap (fps binds
-     work), and F8 (load position) is off.
-   - These have no keys by default; set `RecordInputs`, `ReplayInputs`, `StopInputs`,
-     `TakeOver` and `Rewind` in settings.ini to use keys.
+     work), and F8 (load position) is off. The *Engine timing* header shows those switches.
+   - These have no keys by default; give them keys in Settings → Hotkeys.
 
 To move the panel, drag it with the same mouse button. The position is remembered.
 

@@ -104,7 +104,7 @@ constexpr uint32_t kMaxSrandLogs = 64;
 
 bool g_fixedSeedFlag = false;
 bool g_benchmarkFlag = false;
-uint32_t g_seed = 0;
+std::atomic<uint32_t> g_seed{0};  // [Research] Seed
 std::atomic<bool> g_reseedOnLoad{false};
 std::atomic<bool> g_reseedRequested{false};
 bool g_wasLoading = false;   // game thread only
@@ -116,7 +116,11 @@ uint32_t g_traceFrame = 0;
 double g_traceGameSeconds = 0.0;
 std::atomic<bool> g_tracing{false};
 std::atomic<float> g_traceProgress{0.0f};
-float g_traceLength = 15.0f;
+std::atomic<float> g_traceLength{15.0f};  // [Research] TraceSeconds
+// [Research] WriteTraces: off by default. Replays don't need the trace (they use the rand hash,
+// which is kept either way); it's for research into the remaining drift. Each trace also walks
+// the stack on every game-thread rand() call while it runs.
+std::atomic<bool> g_writeTraces{false};
 char g_lastTraceName[96] = "";
 std::atomic<bool> g_traceNameReady{false};
 
@@ -250,7 +254,7 @@ void StartTrace() {
             "# map %s, fixed step %s (%.3f fps), lockstep clock %s, seed %u, -FIXEDSEED %s, -ONETHREAD %s, "
             "speed %.0f%%\n",
             game::LevelName().c_str(), fixed ? "on" : "off", fixed ? 1.0 / Global<double>(kFixedDeltaTime) : 0.0,
-            timectl::LockstepActive() ? "on" : "off", g_seed, g_fixedSeedFlag ? "yes" : "no",
+            timectl::LockstepActive() ? "on" : "off", g_seed.load(), g_fixedSeedFlag ? "yes" : "no",
             CommandLineHas(L"onethread") ? "yes" : "no", timectl::Speed() * 100.0);
     fprintf(g_trace,
             "# columns: frame delta_ms rand_game rand_other rand_hash holdrand srand_seed "
@@ -294,8 +298,9 @@ void WriteTraceLine(double deltaSeconds, uint32_t gameCalls, uint32_t otherCalls
 
 // --- Reseed (game thread) ---
 void Reseed() {
-    g_origSrand(g_seed);                   // this thread's rand() state
-    Global<int32_t>(kSRandSeed) = int32_t(g_seed);  // the engine's appSRand() state
+    uint32_t seed = g_seed;
+    g_origSrand(seed);                   // this thread's rand() state
+    Global<int32_t>(kSRandSeed) = int32_t(seed);  // the engine's appSRand() state
     g_gameRandHash = kFnvOffset;
     g_lastGameCalls = g_gameRandCalls;  // so the trace's first line counts from here
     g_lastOtherCalls = g_otherRandCalls;
@@ -303,8 +308,8 @@ void Reseed() {
     g_callerOverflow = 0;
     uint32_t* hold = HoldRand();
     // Our srand just wrote the seed, so if the layout guess is right we read it back here.
-    g_holdRandOk = hold && *hold == g_seed;
-    LOG("Reseeded the game thread: srand(%u), GSRandSeed = %u (rand state readout %s)", g_seed, g_seed,
+    g_holdRandOk = hold && *hold == seed;
+    LOG("Reseeded the game thread: srand(%u), GSRandSeed = %u (rand state readout %s)", seed, seed,
         g_holdRandOk ? "verified" : "unavailable");
 }
 
@@ -379,7 +384,7 @@ void BeforeFrame() {
     g_wasLoading = loading;
     if (g_reseedRequested.exchange(false)) {
         Reseed();
-        StartTrace();
+        if (g_writeTraces) StartTrace();
     }
     // Frame 0 of a recording: only at the end of a real load (the manual "Now" reseed doesn't count).
     if (loadEnded) replay::OnLoadEnd();
@@ -430,10 +435,11 @@ bool Install() {
     g_benchmarkFlag = Global<int32_t>(kIsBenchmarking) != 0;
     g_fixedSeedFlag = CommandLineHas(L"fixedseed");
     g_fixedFps = std::clamp(settings::GetFloat(L"Research", L"FixedStepFps", 60.0f), 10.0f, 1000.0f);
-    g_lockstepWanted = settings::GetString(L"Research", L"LockstepClock", L"1") != L"0";
-    g_followCap = settings::GetString(L"Research", L"FixedStepFollowsCap", L"1") != L"0";
+    g_lockstepWanted = settings::GetBool(L"Research", L"LockstepClock", true);
+    g_followCap = settings::GetBool(L"Research", L"FixedStepFollowsCap", true);
     g_seed = uint32_t(wcstoul(settings::GetString(L"Research", L"Seed", L"0").c_str(), nullptr, 10));
     g_traceLength = std::clamp(settings::GetFloat(L"Research", L"TraceSeconds", 15.0f), 1.0f, 600.0f);
+    g_writeTraces = settings::GetBool(L"Research", L"WriteTraces", false);
     LOG("Determinism: GFixedDeltaTime %.6f s (%.2f fps), -BENCHMARK %s, -FIXEDSEED %s, GSRandSeed %u",
         g_originalFixedDelta, 1.0 / g_originalFixedDelta, g_benchmarkFlag ? "yes" : "no",
         g_fixedSeedFlag ? "yes" : "no", uint32_t(Global<int32_t>(kSRandSeed)));
@@ -487,18 +493,25 @@ void ToggleFixedStep() {
     if (g_available && !g_forced) g_fixedWanted = !g_fixedWanted;
 }
 float FixedStepFps() { return g_fixedFps; }
+// The panel's settings are saved for the next time TAShonored is loaded.
 void SetFixedStepFps(float fps) {
-    if (!g_forced) g_fixedFps = std::clamp(fps, 10.0f, 1000.0f);
+    if (g_forced) return;
+    g_fixedFps = std::clamp(fps, 10.0f, 1000.0f);
+    settings::SetFloat(L"Research", L"FixedStepFps", g_fixedFps);
 }
 float EffectiveFps() { return g_effectiveFps; }
 bool FollowCap() { return g_followCap; }
 void ToggleFollowCap() {
-    if (!g_forced) g_followCap = !g_followCap;
+    if (g_forced) return;
+    g_followCap = !g_followCap;
+    settings::SetBool(L"Research", L"FixedStepFollowsCap", g_followCap);
 }
 bool LaunchedWithBenchmark() { return g_benchmarkFlag; }
 bool LockstepClock() { return g_lockstepWanted; }
 void ToggleLockstepClock() {
-    if (!g_forced) g_lockstepWanted = !g_lockstepWanted;
+    if (g_forced) return;
+    g_lockstepWanted = !g_lockstepWanted;
+    settings::SetBool(L"Research", L"LockstepClock", g_lockstepWanted);
 }
 double LastDeltaMs() { return g_lastDeltaMs; }
 
@@ -531,6 +544,11 @@ void SetForcedForInputs(bool on) {
 bool ControlsLocked() { return g_forced; }
 void SetFpsOverride(float fps) { g_fpsOverride = fps; }
 uint32_t Seed() { return g_seed; }
+void SetSeed(uint32_t seed) {
+    if (g_forced) return;
+    g_seed = seed;
+    settings::SetString(L"Research", L"Seed", std::to_wstring(seed));
+}
 uint32_t RandHash() { return g_gameRandHash; }
 bool LastLoadRng(uint32_t& calls, uint32_t& hash) {
     calls = g_lastLoadCalls;
@@ -541,6 +559,15 @@ bool LastLoadRng(uint32_t& calls, uint32_t& hash) {
 bool Tracing() { return g_tracing; }
 float TraceSeconds() { return g_traceProgress; }
 float TraceLength() { return g_traceLength; }
+void SetTraceLength(float seconds) {
+    g_traceLength = std::clamp(seconds, 1.0f, 600.0f);
+    settings::SetFloat(L"Research", L"TraceSeconds", g_traceLength);
+}
+bool WriteTraces() { return g_writeTraces; }
+void SetWriteTraces(bool on) {
+    g_writeTraces = on;
+    settings::SetBool(L"Research", L"WriteTraces", on);
+}
 std::string LastTraceFile() { return g_traceNameReady ? std::string(g_lastTraceName) : std::string(); }
 
 }  // namespace tas::determinism

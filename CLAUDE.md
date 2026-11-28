@@ -25,23 +25,35 @@ live in `CLAUDE.local.md` (not committed).
   (Ctrl+Insert, the `MovePanel` action) and while the game's Esc menu is open. Then the cursor
   comes from GetCursorPos scaled to the back buffer, and the click button ([Panel] ClickButton,
   default Right; the owner's middle button is a jump macro) acts as ImGui's left button. The game
-  still sees that click, so Left would also click the Esc menu item under the panel. Trail, blink-marker and no-blind toggles, New attempt, Export, and the ghost list
-  are panel widgets. The player is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call sees the
-  scaled clock.
+  still sees that click, so Left would also click the Esc menu item under the panel. The player
+  is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call
+  sees the scaled clock. overlay.cpp draws the status line and a tab bar; the selected tab is saved
+  in [Panel] Tab (ImGui doesn't persist it). The tabs are in `panel_practice.cpp` (readouts, mana
+  bar/graph, position, attempt, ghost list, trail/no-blind toggles), `panel_tas.cpp` (recording,
+  replay, "Engine timing" header) and `panel_settings.cpp` (hotkeys, [Panel] display switches
+  ShowPositionNumbers/ShowManaGraph/ShowTrailLegend, other settings, developer readouts).
+  `panel.h` has the shared colors, KeyHint and Options. The panel gets no keyboard, so number
+  settings are sliders that apply when let go (each change writes settings.ini).
 - `src/dll/time_control.cpp`: hooks QPC/timeGetTime/GetTickCount and returns a rebased virtual
   clock (speed presets 100…2%). Pause = speed 0, applied after the next Present. Step = speed 1
   until the next Present. `RealSeconds()` uses the trampoline. Overlay FPS shows game and real fps.
 - `src/dll/hotkeys.cpp`: all hotkeys, polled every 5 ms on the DLL's main thread (works while
-  paused) and only while the game window is focused. They are configurable in
+  paused) and only while the game window is focused. A binding is one atomic uint32 (vk | Ctrl
+  0x100 | Shift 0x200 | Alt 0x400), read by three threads without a lock; `Label()` builds the text
+  from it. Rebinding (Settings tab): the panel sets the action to capture, the hotkey thread takes
+  the next named key that goes down (keys already held don't count, Esc cancels) and saves it;
+  `Generation()` bumps so replay.cpp's "is this our key" cache is cleared. They are configurable in
   `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; a binding's modifiers
   must be held, extra ones are ignored (Shift = sprint), and when two bindings share a key the
   one naming more held modifiers wins; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
   speed, Home 100%, End pause, Delete step (hold = repeat), F7/F8 save/load position, Ctrl+End
   unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice),
   RestartAttempt, ToggleFixedStep, ReseedTrace, RecordInputs, ReplayInputs, StopInputs and
-  TakeOver have no key by default (they're panel buttons), but can be bound. The overlay
-  shows the labels from the settings file.
+  TakeOver have no key by default (they're panel buttons), but can be bound.
 - `src/dll/settings.cpp`: settings.ini access. Missing keys are written with their defaults.
+  Set* functions write a value at once (WritePrivateProfileStringW; the line's `; comment` is
+  lost). Modules apply settings live and save them: trail toggles, no-blind darkness, rewind
+  seconds, take over at end, fixed step fps/follow cap/lockstep/seed, traces, click button.
 - `src/dll/world_draw.cpp`: projection from the camera POV (FRotationMatrix axes, horizontal FOV),
   near-plane clipping, ground circles.
 - `src/dll/trail.cpp`: render-thread-only. An attempt is a whole mission run (60 Hz, up to
@@ -67,8 +79,8 @@ live in `CLAUDE.local.md` (not committed).
     frame's feet; the end is where mode leaves 1 (move). They're drawn as a green takeoff ring, an
     orange landing ring and an arrow in the landing color (`world::Arrow`, the head faces the
     camera). The ghost's are the same colors, fainter. The ghost's trail fades from pale to pink
-    by its run time. Trail (lines + ghost dot) and blink markers are separate toggles. [Trail]
-    ShowBlinks sets the starting state of the blink toggle.
+    by its run time. Trail (lines + ghost dot) and blink markers are separate toggles, saved as
+    [Trail] Show / ShowBlinks.
   - Entering a map shows a split against the ghost's n-th entry into the same map.
   - The ghost is drawn per map; the ghost dot is at the same run time.
   - Ghost files: `ghosts\*.ghost`, text v2 with `map=` lines and per-point map indices (v1 still
@@ -90,14 +102,16 @@ live in `CLAUDE.local.md` (not committed).
   Fixed step = writes GUseFixedTimeStep/GFixedDeltaTime at frame start; the engine then skips its
   limiter, so `timectl::OnFixedFrame` paces, pauses and steps there. Reseed = srand on the game
   thread + GSRandSeed. "Reseed each load" reseeds at load start (the load's first game-thread
-  rand, or the loading flag) and at load end, then traces. Needed: actors made during the load
+  rand, or the loading flag) and at load end. Needed: actors made during the load
   (e.g. DisRatSwarm's first m_FramesUntilDetection) draw random numbers. Lockstep clock
   (`timectl`, fixed step only): the game thread's QPC stands still within a frame and moves one
   step per frame (valve: real time after 0.25 s in one frame), because Arkane's job queue
   (0x937270) runs jobs on a 0.9 ms real-time budget. Measured: hands-off runs identical for 900
   frames (L_TowerRtrn_Yard_P), 2 of 3 for 3438 frames (L_Bridge_Part1a_P); the remaining split
   is an NPC face job a frame early. Per-frame traces (with 3-level rand caller stacks) go to
-  `traces\`. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock, FixedStepFollowsCap
+  `traces\` after each reseed, only with [Research] WriteTraces=1 (off by default; replays only
+  need the rand hash, which is kept either way). Remove or compile out the trace code before a
+  public release. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock, FixedStepFollowsCap
   (the fixed step uses the engine's fps cap, so fps binds work; 1-1000 fps).
 - `src/dll/input_hook.cpp`: hooks the game viewport client's InputKey/InputAxis/InputChar
   (FViewportClient vtable slots 6/8/10) and UWindowsClient::Tick, where a replay injects each
