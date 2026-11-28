@@ -23,6 +23,8 @@ enum class Action {
     // No key by default (they're panel buttons), but they can be bound:
     ToggleTrail,
     ToggleNoBlind,
+    TogglePickups,
+    ToggleTriggers,
     ExportGhost,
     ImportGhost,    // next ghost choice
     RestartAttempt,

@@ -425,6 +425,61 @@ bool SetBindingCommand(const char* name, const std::wstring& command, std::wstri
     return SafeWriteBytes(text, command.c_str(), sizeof(wchar_t) * size_t(length)) && Write(bind + 12, length);
 }
 
+bool ReadMemory(uintptr_t address, void* out, size_t size) { return address && SafeCopy(out, address, size); }
+uintptr_t ObjectClass(uintptr_t object) { return object ? ReadPtr(object + 0x30) : 0; }
+uintptr_t SuperClass(uintptr_t cls) { return cls ? ReadPtr(cls + 0x44) : 0; }
+std::string ObjectName(uintptr_t object) {
+    int32_t index = -1;
+    return object && Read(object + 0x28, index) ? NameFromIndex(index) : std::string();
+}
+uintptr_t PlayerPawn() { return g_offsets ? ReadPtr(g_base + g_offsets->playerPtr) : 0; }
+
+bool LevelActors(std::vector<uintptr_t>& out) {
+    out.clear();
+    // Pawn -> Actor.WorldInfo (+0x160). An actor's Outer (+0x24) is the level it's in, so the
+    // WorldInfo's is the persistent level.
+    uintptr_t worldInfo = ReadPtr(PlayerPawn() + 0x160);
+    uintptr_t persistent = worldInfo ? ReadPtr(worldInfo + 0x24) : 0;
+    if (!persistent) return false;
+    // ULevel's actor list is native, so it isn't in the reflection data: UE3's ULevelBase starts
+    // with it (a TArray<AActor*>: data, count, capacity) right after the UObject header, at +0x38.
+    // UE3 keeps the level's WorldInfo at index 0, which confirms the guess.
+    auto addLevel = [&](uintptr_t level) {
+        uintptr_t data = ReadPtr(level + 0x38);
+        int32_t count = 0;
+        if (!data || !Read(level + 0x3C, count) || count <= 0 || count > 500000) return;
+        size_t start = out.size();
+        out.resize(start + size_t(count));
+        if (!SafeCopy(out.data() + start, data, sizeof(uintptr_t) * size_t(count))) {
+            out.resize(start);
+            return;
+        }
+        std::erase(out, uintptr_t(0));  // destroyed actors leave empty slots
+    };
+    uintptr_t first = 0;
+    if (!Read(ReadPtr(persistent + 0x38), first) || first != worldInfo) {
+        static bool logged = false;
+        if (!logged) LOG("Level actor list not where expected (first entry %08X, WorldInfo %08X)", unsigned(first), unsigned(worldInfo));
+        logged = true;
+        return false;
+    }
+    addLevel(persistent);
+    // WorldInfo.StreamingLevels (+0x314): LevelStreaming objects. LoadedLevel +0x40, bIsVisible
+    // = bit 0 of +0x5C. Most of a map's actors are in these.
+    uintptr_t streaming = ReadPtr(worldInfo + 0x314);
+    int32_t count = 0;
+    if (streaming && Read(worldInfo + 0x318, count) && count > 0 && count < 1000) {
+        for (int32_t i = 0; i < count; ++i) {
+            uintptr_t entry = ReadPtr(streaming + uintptr_t(i) * 4);
+            uint32_t flags = 0;
+            if (!entry || !Read(entry + 0x5C, flags) || !(flags & 1)) continue;
+            uintptr_t level = ReadPtr(entry + 0x40);
+            if (level && level != persistent) addLevel(level);
+        }
+    }
+    return true;
+}
+
 bool CaptureState(SavedState& out) {
     if (!g_offsets) return false;
     const Offsets& o = *g_offsets;

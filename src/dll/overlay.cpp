@@ -20,10 +20,12 @@
 #include "log.h"
 #include "panel.h"
 #include "paths.h"
+#include "pickups.h"
 #include "replay.h"
 #include "settings.h"
 #include "time_control.h"
 #include "trail.h"
+#include "triggers.h"
 #include "world_draw.h"
 
 namespace tas::overlay {
@@ -184,9 +186,15 @@ double NowSeconds() {
 
 // Things drawn into the 3D world: trail, ghost, blink target.
 void DrawWorld(const game::PlayerSnapshot& p, const std::string& level) {
-    if (!p.valid) return;
+    if (!p.valid || game::IsLoading()) {
+        pickups::Clear();
+        triggers::Clear();
+        return;
+    }
     world::Camera cam = world::MakeCamera(p.view, ImGui::GetIO().DisplaySize);
     ImDrawList* draw = ImGui::GetBackgroundDrawList();  // behind our panel
+    triggers::Draw(draw, cam, p.view.location);  // first: pickups and the trail go on top
+    pickups::Draw(draw, cam, p.view.location);
     trail::Draw(draw, cam, p.view.location, level);
 
     if (p.blinkAiming) {

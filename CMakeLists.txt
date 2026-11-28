@@ -63,6 +63,8 @@ add_library(TAShonored SHARED
     src/dll/panel_practice.cpp
     src/dll/panel_settings.cpp
     src/dll/panel_tas.cpp
+    src/dll/pickups.cpp
+    src/dll/triggers.cpp
     src/dll/time_control.cpp
     src/dll/hotkeys.cpp
     src/dll/settings.cpp

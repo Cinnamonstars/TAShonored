@@ -41,6 +41,12 @@ trails and ghosts, position save/load, and input recording with exact replays.
     FOV) for future replays.
   - Instant position save/load.
   - No-blind toggle.
+  - **Pickups:** a marker with a label and distance at every mana and health potion, rune, bone
+    charm, grenade, spring razor and bullet/bolt pickup, through walls. Picked-up ones disappear.
+    Each kind can be switched off.
+  - **Triggers:** wireframes of the level's trigger volumes and triggers, with their real shapes,
+    named like the level scripts name them; faint when switched off. Optional: invisible walls
+    (blocking volumes), pain and water volumes, level streaming volumes.
   - Blink aim distance and height.
 - **Milestone 5 (in testing):** input recording and replay.
   - Record your inputs from a save load, then replay them from the same save. The game runs on a

@@ -16,6 +16,8 @@ feature works is in `devlog.md`.
 | Input recording | Medium | In testing (milestone 5) |
 | Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): exact within one map from a save load, plus take over. Rare RNG drift |
 | Full world rewind | Not realistic as in emulators | Done the realistic way (milestone 5): quickload, fast-forward the replay, pause, take over |
+| Pickup highlights (potions, runes, charms, ammo) | Medium | Done (2026-11-28, devlog section 14) |
+| Trigger and volume highlights | Medium | Done (2026-11-28, devlog section 14); map-change triggers not marked yet |
 | Input editing (frame-by-frame editor) | After replay works | Not started |
 
 **Change from the plan:** slowdown was meant to use the engine's time dilation (what Bend Time

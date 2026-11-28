@@ -13,8 +13,10 @@
 #include "noblind.h"
 #include "overlay.h"
 #include "panel.h"
+#include "pickups.h"
 #include "practice.h"
 #include "trail.h"
+#include "triggers.h"
 
 namespace tas::panel {
 namespace {
@@ -202,6 +204,20 @@ void DrawPracticeTools(bool interactive) {
         }
     } else {
         ImGui::TextDisabled("No-blind unavailable (see log)");
+    }
+    bool pickupsShown = pickups::Visible();
+    if (ImGui::Checkbox(("Pickups" + KeyHint(Action::TogglePickups) + "##pickups").c_str(), &pickupsShown)) {
+        pickups::Toggle();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Which pickups and how far: Settings > Practice");
+    ImGui::SameLine();
+    bool triggersShown = triggers::Visible();
+    if (ImGui::Checkbox(("Triggers" + KeyHint(Action::ToggleTriggers) + "##triggers").c_str(), &triggersShown)) {
+        triggers::Toggle();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Trigger volumes (yellow) and triggers (orange); faint = switched off.\n"
+                          "Invisible walls, pain/water and streaming volumes: Settings > Practice");
     }
     if (ImGui::Button(("New attempt" + KeyHint(Action::RestartAttempt) + "##new").c_str())) {
         trail::NewAttempt();

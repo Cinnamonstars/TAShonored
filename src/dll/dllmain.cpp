@@ -9,12 +9,14 @@
 #include "log.h"
 #include "noblind.h"
 #include "overlay.h"
+#include "pickups.h"
 #include "render_hook.h"
 #include "replay.h"
 #include "savefiles.h"
 #include "settings.h"
 #include "time_control.h"
 #include "trail.h"
+#include "triggers.h"
 
 // ENTRY POINT
 // When TAShonoredLoader injects this DLL, Windows calls DllMain inside
@@ -31,6 +33,8 @@ DWORD WINAPI MainThread(LPVOID) {
     tas::settings::Init();
     tas::hotkeys::LoadSettings();
     tas::trail::LoadSettings();
+    tas::pickups::LoadSettings();
+    tas::triggers::LoadSettings();
     tas::game::Init();
     tas::replay::MoveOldFiles();  // files from before the mission folders
     tas::trail::MoveOldFiles();

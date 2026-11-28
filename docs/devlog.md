@@ -711,3 +711,58 @@ runtime's buffer in memory. Once a second `fflush` hands it to Windows, which al
 its file cache (RAM) and writes it to the drive later on its own threads. Keeping everything in
 memory until the end would gain nothing measurable, and a crash would lose the whole recording
 instead of the last second. Recordings are about 150 bytes per frame (2 MB for 13,000 frames).
+
+## 14. Pickups and triggers in the world
+
+Two highlights drawn through walls, like the trail:
+- **Pickups:** a colored dot, label and distance on each mana and health potion, rune, bone charm,
+  grenade, spring razor and bullet or bolt pickup.
+- **Triggers:** wireframes of trigger volumes and triggers, the invisible shapes that start
+  cutscenes, conversations and map changes. Optionally also blocking volumes (invisible walls),
+  pain and water volumes, and level streaming volumes.
+
+**Finding the actors.** Everything placed in a map is an actor in a level's actor list. That list
+is native C++, so the reflection dump (section 3) doesn't show it. UE3's level class starts with
+it, right after the object header (+0x38), and keeps the level's WorldInfo as its first entry, so
+"entry 0 is the WorldInfo" checks the guess every time. A map is split into a persistent level
+plus *streaming levels*: chunks the engine loads and unloads as you move, without a loading
+screen. (A level streaming volume is a region that says "while the player is in here, keep these
+chunks loaded".) Most actors live in those chunks, so the list covers the persistent level and
+every visible streaming level. In the Overseer's office that's about 2,000 actors, 83 of them
+pickups.
+
+**What kind of actor is it?** Every object points to its class, and each class to the class it
+extends (`SuperField`). Walking up that chain until a known name appears (`DisElixirMana`,
+`DisStatPickup`, `TriggerVolume`...) works for subclasses too. The answer is cached per class.
+- Runes and coins are the same class (`DisAbstractItemPickup`). They differ in the item they
+  give, which is compared with the rune item named in the player's own settings.
+- Ammo pickups carry their contents in `m_CurAmmo[8]`, one count per ammo type, so the label can
+  say "Bolts 3, Sleep darts 2". Grenades and spring razors are ammo types too.
+- A picked-up item is hidden, deleted, or flying into your hands (`m_pTravellingTowardPC`) and
+  isn't drawn.
+
+The list is read again after each load and every second (pickups dropped by NPCs). Each frame only
+the pickups found are read: a few hundred small reads.
+
+**Drawing a volume's real shape.** A volume's collision is a set of convex hulls (`BrushAggGeom`):
+corner points plus triangles, in the volume's own coordinates. The component's `LocalToWorld`
+matrix (position, rotation, scale in one 4x4 matrix) turns them into world positions. Unreal
+multiplies a row vector by the matrix, so a point's world position is x times the first row, plus
+y times the second, plus z times the third, plus the fourth. Drawing every triangle edge would
+show a diagonal across each face, so an edge between two triangles facing the same way (normals
+almost equal) is left out. As a check, the hull's bounding box must match the one the engine keeps
+for the component; otherwise that box is drawn instead. In testing every hull matched, and the
+triggers lined up with where their events fire. Triggers (the actor class, not the volume) are
+cylinders: their `CylinderComponent` has a radius and a half height.
+
+**A C++ trap met on the way:** `std::vector<Vec3> vertices(size_t(count));` doesn't make a
+vector. C++ reads it as the declaration of a function named `vertices` that takes a `size_t`
+parameter called `count` (the "most vexing parse"). `static_cast<size_t>(count)` (or braces)
+makes it an expression again.
+
+**The engine's own debug drawing** (`show VOLUMES`, `show COLLISION`) did nothing in the console.
+It's most likely compiled out of the shipped game, so the tool draws everything itself.
+
+Still to do: marking the triggers that lead to a map change. That means following each trigger's
+Kismet events (`GeneratedEvents`, `OutputLinks`) to a `SeqAct_PrepareMapChange` or
+`SeqAct_CommitMapChange`.

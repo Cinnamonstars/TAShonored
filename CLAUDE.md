@@ -101,6 +101,17 @@ live in `CLAUDE.local.md` (not committed).
 - Clock hooks use a seqlock: readers never write shared memory. Until the first speed change
   they pass straight through to the real functions.
 - `src/dll/practice.cpp`: position save/load via game::CaptureState/RestoreState (same map only).
+- `src/dll/pickups.cpp`, `src/dll/triggers.cpp`: world highlights (render thread). Both use
+  `game::LevelActors` (the persistent level's and each visible streaming level's actor list,
+  native ULevel.Actors TArray at +0x38, checked by Actors[0] == WorldInfo) and classify actors by
+  walking Class -> SuperField names (cached per class). Pickups: rescan on a new pawn and every
+  1 s; each frame reads flags and location and skips hidden, deleted, being-destroyed or
+  flying-to-player ones. Runes = DisAbstractItemPickup whose item is the pawn tweaks' rune item;
+  DisStatPickup labels come from m_CurAmmo[8]. Triggers: TriggerVolume (yellow), Trigger (orange
+  cylinder), optional Blocking / pain+water / LevelStreaming volumes; shapes from
+  BrushAggGeom.ConvexElems transformed by LocalToWorld, diagonals of flat faces dropped, checked
+  against PrimitiveComponent.Bounds (falls back to that box). Faint = bCollideActors off (or
+  disabled). Settings [Pickups], [Triggers].
 - `src/dll/noblind.cpp`: naked-asm MinHook detour at 0x6C5C0A that caps the fade overlay alpha
   [ebp-58h]. It runs after the game's own fade logic, unlike the CE table (see devlog section 5).
 - `src/dll/determinism.cpp`: research tools, 1.2 only. Hooks appUpdateTimeAndHandleMaxTickRate
@@ -188,6 +199,20 @@ live in `CLAUDE.local.md` (not committed).
   Actor.Rotation +0xD0, Physics +0x104 (1 walking, 2 falling). CylinderComponent +0x3E0 →
   CollisionHeight +0x1C4. Map name: GWorld [exe+0xFB7838] → +0x2C0 → +0x314 → [0] → +0x38 = FName index.
   Globals: [exe+0xFB51CC] = GEngine (DishonoredEngine).
+- World actors: ULevel.Actors at +0x38 (native; Actors[0] is the WorldInfo), WorldInfo.Outer is the
+  persistent level, WorldInfo.StreamingLevels +0x314 (LevelStreaming: LoadedLevel +0x40,
+  bIsVisible +0x5C bit 0). Actor flags +0x120 (bHidden 0x2, bDeleteMe 0x8), +0x124 (bPendingDelete
+  0x400000, bCollideActors 0x10000000), Tag +0x170, CollisionComponent +0x208. UStruct.SuperField
+  +0x44. PrimitiveComponent: LocalToWorld +0x60 (row-vector matrix), Bounds +0xCC (origin,
+  extent, sphere radius). BrushComponent.BrushAggGeom +0x1C8 (ConvexElems +0x24; KConvexElem
+  0x64 bytes: VertexData +0, FaceTriData +0x18). Trigger.CylinderComponent +0x248
+  (CollisionHeight +0x1C4 = half height, CollisionRadius +0x1C8).
+- Pickups: DisPickup_Base flags +0x384 (being destroyed 0x2, on an NPC 0x4), m_pTravellingTowardPC
+  +0x388. DisElixirMana / DisElixirHealth / DisWhaleBoneCharm by class.
+  DisAbstractItemPickup.m_pTweaks +0x3B0 -> m_pAbstractItem +0xDC, compared with pawn
+  m_pPawnTweaks +0x748 -> m_pRuneItem +0x1E4 (m_pMoneyItem +0x1E0). DisStatPickup.m_CurAmmo[8]
+  +0x3B0: bullet, explosive bullet, bolt, sleep dart, incendiary bolt, spring razor, grenade,
+  sticky grenade.
 - Blink: m_fBlinkDistanceMax +0x90, m_BlinkMode +0xC9 (0 warmup, 1 move, 2 cooldown),
   m_TargetPoint +0x60 (destination), m_TargetingDisplayGroundPoint +0xD0 (ground below it).
   Aiming = m_bActive && mode 0, measured in-game. The indicator component's bAttached stays 0,

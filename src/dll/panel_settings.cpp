@@ -10,9 +10,11 @@
 #include "noblind.h"
 #include "overlay.h"
 #include "panel.h"
+#include "pickups.h"
 #include "replay.h"
 #include "settings.h"
 #include "trail.h"
+#include "triggers.h"
 
 namespace tas::panel {
 namespace {
@@ -109,6 +111,33 @@ void DrawPracticeOptions() {
     }
     bool pause = trail::PauseWithMenu();
     if (ImGui::Checkbox("Attempt time stops while the Esc menu is open", &pause)) trail::SetPauseWithMenu(pause);
+
+    ImGui::SeparatorText("Pickups shown");
+    // Two columns; the table makes each column as wide as its longest label.
+    if (ImGui::BeginTable("##pickupkinds", 2, ImGuiTableFlags_SizingFixedFit)) {
+        for (int i = 0; i < int(pickups::Category::Count); ++i) {
+            auto category = pickups::Category(i);
+            bool on = pickups::CategoryOn(category);
+            ImGui::TableNextColumn();
+            if (ImGui::Checkbox(pickups::CategoryName(category), &on)) pickups::SetCategory(category, on);
+        }
+        ImGui::EndTable();
+    }
+    static SliderCopy<float> distance;
+    if (Slider("Up to this far away##pickups", distance, pickups::Distance(), 5.0f, 200.0f, "%.0f m")) {
+        pickups::SetDistance(distance.value);
+    }
+
+    ImGui::SeparatorText("Triggers and volumes shown");
+    for (int i = 0; i < int(triggers::Category::Count); ++i) {
+        auto category = triggers::Category(i);
+        bool on = triggers::CategoryOn(category);
+        if (ImGui::Checkbox(triggers::CategoryName(category), &on)) triggers::SetCategory(category, on);
+    }
+    static SliderCopy<float> triggerDistance;
+    if (Slider("Up to this far away##triggers", triggerDistance, triggers::Distance(), 5.0f, 200.0f, "%.0f m")) {
+        triggers::SetDistance(triggerDistance.value);
+    }
 }
 
 void DrawTasOptions() {

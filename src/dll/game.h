@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Everything that knows about Dishonored's memory layout lives here.
 namespace tas::game {
@@ -137,6 +138,21 @@ int32_t CurrentMission();
 // another slot, then put back). Only into the existing string buffer: false if it doesn't fit or
 // the binding isn't there. `previous` gets the old command. Game thread.
 bool SetBindingCommand(const char* name, const std::wstring& command, std::wstring* previous);
+
+// --- Objects and actors in the world (for highlights; render thread) ---
+// Reads memory without crashing on a bad address (false instead).
+bool ReadMemory(uintptr_t address, void* out, size_t size);
+template <class T>
+bool ReadValue(uintptr_t address, T& out) {
+    return address != 0 && ReadMemory(address, &out, sizeof(T));
+}
+uintptr_t ObjectClass(uintptr_t object);   // UObject.Class
+uintptr_t SuperClass(uintptr_t cls);       // UStruct.SuperField: the class it extends
+std::string ObjectName(uintptr_t object);  // UObject.Name's text, e.g. "DisElixirMana"
+uintptr_t PlayerPawn();                    // 0 in menus and loading screens
+// Every actor in the persistent level and the visible streaming levels (destroyed ones leave null
+// entries, which are left out). False if there's no level, or its layout isn't what we expect.
+bool LevelActors(std::vector<uintptr_t>& out);
 
 bool CaptureState(SavedState& out);
 // Writes the saved state back into the game. Returns false (and explains why) on failure.

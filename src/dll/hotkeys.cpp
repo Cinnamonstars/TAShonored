@@ -10,11 +10,13 @@
 #include "log.h"
 #include "noblind.h"
 #include "overlay.h"
+#include "pickups.h"
 #include "practice.h"
 #include "replay.h"
 #include "settings.h"
 #include "time_control.h"
 #include "trail.h"
+#include "triggers.h"
 
 namespace tas::hotkeys {
 namespace {
@@ -72,6 +74,8 @@ constexpr ActionInfo kActions[] = {
     {L"LoadPosition", L"F8", "Load position"},
     {L"ToggleTrail", L"", "Show / hide the trail"},
     {L"ToggleNoBlind", L"", "No-blind on / off"},
+    {L"TogglePickups", L"", "Show / hide pickups"},
+    {L"ToggleTriggers", L"", "Show / hide triggers and volumes"},
     {L"ExportGhost", L"", "Export the last attempt as a ghost"},
     {L"ImportGhost", L"", "Next ghost choice"},
     {L"RestartAttempt", L"", "New attempt"},
@@ -303,6 +307,8 @@ void Poll() {
                 break;
             case Action::ToggleTrail: trail::Toggle(); break;
             case Action::ToggleNoBlind: noblind::Toggle(); break;
+            case Action::TogglePickups: pickups::Toggle(); break;
+            case Action::ToggleTriggers: triggers::Toggle(); break;
             case Action::ExportGhost: trail::ExportGhost(); break;
             case Action::ImportGhost: trail::NextGhost(); break;
             case Action::RestartAttempt:
