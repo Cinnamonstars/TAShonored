@@ -458,3 +458,53 @@ How a replay works, briefly:
 **A clamp that was wrong.** The fixed step had a 10 fps minimum, so the 2.46 and 5 fps binds
 were recorded and replayed as 10 fps. That's consistent between record and replay, but not what
 the real game does with those binds, and low-fps tricks depend on it. The minimum is now 1 fps.
+
+**Take over (step 6, 2026-11-28).** Replay to frame N, then keep
+playing yourself; the result is a new recording (`rec-<date>-<time>-from<N>.tasinputs`) whose
+first N frames are the replay's.
+- *Why every replay writes a file.* The obvious way would be to write frames 0..N-1 out at the
+  moment you take over. For a long recording that's tens of megabytes of text in one frame,
+  easily more than 0.25 s. That's the lockstep clock's valve (section 8): real time would leak
+  into the game's job queue on exactly that frame, and the new file might not replay the same.
+  So a replay records itself as it plays, through the same code as a recording: the events it
+  hands over, the key and cursor answers, this run's checkpoints. The file is a `.part` (not in
+  the panel's list). Taking over only switches where the input comes from, and the file carries
+  on. Without a take over it's deleted. A nice side effect: the checkpoints are this run's, so
+  the new file replays consistently even after RNG drift.
+- *Frame boundary.* Pause holds the game thread at the very start of a frame, before the replay
+  code runs. So "paused at frame N, Take over, step" makes N+1 the first frame of your input.
+- *Held keys.* During a replay the game never sees your real key presses. When control comes back,
+  TAShonored compares the keys the replay holds with the ones you physically hold. Those are read
+  through the `GetAsyncKeyState` trampoline, because the hooked one would answer with the replay.
+  It then sends the missing Released / Pressed events, and records them. So you can hold W while
+  paused, take over, and W is held on the first live frame. The same fix runs when a replay just
+  ends (step 5's open point).
+- *The double press.* A key pressed while paused is still waiting in Windows' message queue (the
+  game thread isn't pumping messages). One frame after our Pressed, the game's own Pressed
+  arrives. UE3's input code would ignore it, but to be safe a real Pressed within 5 frames of ours
+  is dropped.
+- *Take over at the end* (panel checkbox, `[Replay] TakeOverAtEnd`): a replay that reaches its last
+  frame keeps recording your input. For editing a file by hand, replaying it and playing on.
+
+**Take over, tested (2026-11-28, L_Tower_P).** Six branches, taken over mid-replay (paused, then
+resumed) and at the end. Branches of branches work too. Of four replays of branches, three stayed
+in sync to the end, and the fourth is the drift case below. The
+log shows each take over releasing the keys the replay held (Shift, Space, the right mouse
+button). In the "hold W, pause, take over" test nothing had to be pressed: the replay had pressed
+W itself at frame 18 and never let go, so the game already held it. Not seen yet: a key you hold
+that the replay doesn't (the log would say "pressed W"), and the dropped double press.
+
+**The drift reached the player once.** One branch, replayed, went out of sync at frame 5482:
+position exact, camera pitch -5273 instead of -5274. The traces of the run and its replay show
+the sequence:
+- The random numbers had drifted from frame 1103 on (the face-job wobble from section 8).
+- On frame 5478 the player landed from a jump at the 2.46 fps bind. After that the camera moved by
+  itself for a few frames, with no mouse input.
+- On frame 5480 one random-number call (from 0xC921E0) came in the recorded run but not in the
+  replay. Two frames later the pitch was 1 apart.
+
+So the drift isn't always harmless: something on the camera (probably a landing camera shake)
+draws random numbers, and with the drift it got different ones. The rand() generator itself
+always gives the same sequence after a reseed. A "drift" only means a different caller got a
+given number, which is why the two runs' hashes can match again on frames apart. The fix is
+still the job queue (section 8). Until then, a replay can drift after a big landing.

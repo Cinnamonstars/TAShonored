@@ -20,4 +20,8 @@ void WaitIdle();  // on unload, after the hooks are disabled
 // from replay::OnClientTick (the spot in the frame where the engine delivers real input).
 bool Inject(const replay::Event& event);
 
+// Is this key really held down right now (the keyboard and mouse, not a replay's answer)?
+// Any thread; it doesn't show up in recordings.
+bool PhysicallyDown(int virtualKey);
+
 }  // namespace tas::input

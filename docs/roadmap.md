@@ -13,9 +13,9 @@ feature works is in `devlog.md`.
 | Frame advance | Medium | Done (milestone 3) |
 | Instant position save/load (position, velocity, view, mana) | Medium | In testing (milestone 4) |
 | Path trail plus a ghost of your previous attempt | Medium | In testing (milestone 4) |
-| Input recording | Medium | Not started |
-| Replay that reproduces a run exactly | Hard (research) | Not started |
-| Full world rewind | Not realistic as in emulators | Not started |
+| Input recording | Medium | In testing (milestone 5) |
+| Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): exact within one map from a save load, plus take over. Rare RNG drift |
+| Full world rewind | Not realistic as in emulators | Not started (replay + take over is the realistic version) |
 | Input editing (frame-by-frame editor) | After replay works | Not started |
 
 **Change from the plan:** slowdown was meant to use the engine's time dilation (what Bend Time
@@ -34,22 +34,27 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 2. **Foundation:** DLL plus overlay plus live readouts. *Done.*
 3. **Quick practice wins:** time control, position save/load, trails and ghosts, ability HUD.
    *Done, milestone 4 in testing.*
-4. **Research:** recording, replay and determinism. *Next.*
-5. **If step 4 works:** rewind and the input editor.
+4. **Research:** recording, replay and determinism. *Done, milestone 5 in testing (devlog
+   section 9): recordings from a save load replay exactly, and a replay can be taken over at any
+   frame. The NPC face-job wobble still drifts the random numbers in some runs; once it changed
+   the camera by one unit.*
+5. **If step 4 works:** rewind and the input editor. *Next.*
 
 ## Notes for the open features
 
-- **Input recording:** capture at the engine's input layer each frame. The game reads the
-  keyboard and mouse through DirectInput8 and gamepads through XInput.
-- **Exact replay:** UE3 isn't deterministic. Frame times vary, and RNG, PhysX physics and AI all
-  add variation. UE3 has a fixed-time-step mode and a fixed random seed option, and
-  Dishonored 1.2 still has both (devlog section 8). Hands-off runs repeat exactly when the load
-  is reseeded too; runs with input are the next test, once input recording exists. Even replays that only stay in sync
-  within one room or one trick would be valuable. Ghost files already store the camera per point
-  for this.
+- **Input recording and exact replay** (milestone 5): input is captured where the engine hands
+  it to the game viewport client (keys, axes and characters), plus the game's direct keyboard and
+  cursor reads. It runs with the fixed time step, the reseeded load and the lockstep clock
+  (devlog sections 8 and 9). Real play with blinks, clips and fps binds replays to the last bit.
+  One map per recording (it ends at the next loading screen). The menus and gamepads are untested.
+- **Determinism, open:** the NPC face-animation job (the job queue at 0x937270) still lands a frame
+  early in some runs and shifts every random number after it. In one replay that reached the
+  player: after a landing at the 2.46 fps bind, a random-number call (from 0xC921E0, probably a
+  camera shake) came a frame apart, and the camera pitch was off by 1 two frames later.
 - **Rewind:** the game has too much state for emulator-style rewind. Realistic versions: rewind
   just the player (position save/load already does this), or rewind by loading a save and
-  replaying inputs to an earlier frame, which is how PC TAS tools work. That depends on replay.
+  replaying inputs to an earlier frame, which is how PC TAS tools work. Replay plus take over
+  already does this by hand. Next: replay at full speed up to a chosen frame and pause there.
 - **Input editor:** only after replay works.
 
 ## Open checks and research leads
@@ -61,5 +66,5 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 - **Fade flag:** at 100% fade the game sets `World+0x184` after two timer checks. Its meaning is
   unknown; a lead for fade-based tricks (devlog section 5).
 - **Keeping panel clicks from the game:** the overlay only reads the mouse, so the game also
-  gets the click. Fixing that means hooking the game's input code, the same layer input
-  recording needs.
+  gets the click. The input hooks from milestone 5 can now keep it from the game; so far they only
+  do that while recording (in interact mode).

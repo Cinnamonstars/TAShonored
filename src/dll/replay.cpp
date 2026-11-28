@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>  // std::next
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -26,6 +28,7 @@
 #include "log.h"
 #include "overlay.h"
 #include "paths.h"
+#include "settings.h"
 
 namespace tas::replay {
 namespace {
@@ -38,9 +41,17 @@ namespace {
 std::atomic<Mode> g_mode{Mode::Idle};
 std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_replayRequested{false};  // ToggleReplay from the panel: handled in Tick()
+std::atomic<bool> g_takeOverRequested{false};  // TakeOver(): handled at the next frame (game thread)
+std::atomic<int> g_takeOverAtEnd{-1};          // [Replay] TakeOverAtEnd; -1 until Tick() has read it
 std::atomic<uint32_t> g_framesSoFar{0};
 char g_lastFile[96] = "";
 std::atomic<bool> g_lastFileReady{false};
+
+void SetLastFile(const std::string& name) {
+    g_lastFileReady = false;
+    strcpy_s(g_lastFile, name.c_str());
+    g_lastFileReady = true;
+}
 
 constexpr uint32_t kFnvOffset = 2166136261u;
 constexpr uint32_t kFnvPrime = 16777619u;
@@ -93,6 +104,28 @@ std::string UnrealKeyName(int vk) {
         case VK_MULTIPLY: return "Multiply";
         case VK_DIVIDE: return "Divide";
         case VK_DECIMAL: return "Decimal";
+        // UE3's names for the rest of the keyboard (the engine's virtual-key table). A name the
+        // game doesn't have is skipped where it matters (Recording::keyNames).
+        case VK_ESCAPE: return "Escape";
+        case VK_CAPITAL: return "CapsLock";
+        case VK_NUMLOCK: return "NumLock";
+        case VK_LSHIFT: return "LeftShift";
+        case VK_RSHIFT: return "RightShift";
+        case VK_LCONTROL: return "LeftControl";
+        case VK_RCONTROL: return "RightControl";
+        case VK_LMENU: return "LeftAlt";
+        case VK_RMENU: return "RightAlt";
+        case VK_OEM_1: return "Semicolon";
+        case VK_OEM_PLUS: return "Equals";
+        case VK_OEM_COMMA: return "Comma";
+        case VK_OEM_MINUS: return "Underscore";
+        case VK_OEM_PERIOD: return "Period";
+        case VK_OEM_2: return "Slash";
+        case VK_OEM_3: return "Tilde";
+        case VK_OEM_4: return "LeftBracket";
+        case VK_OEM_5: return "Backslash";
+        case VK_OEM_6: return "RightBracket";
+        case VK_OEM_7: return "Quote";
         default: return {};
     }
 }
@@ -130,11 +163,35 @@ uint32_t InputSettingsHash() {
     return hash;
 }
 
+// The parts of the replay status the panel reads.
+std::mutex g_statusLock;
+ReplayStatus g_status;
+
+void SetStatus(const std::function<void(ReplayStatus&)>& change) {
+    std::lock_guard lock(g_statusLock);
+    change(g_status);
+}
+
+// "rec-20261128-153000<suffix>.tasinputs": the date first, so a sort by name is newest first.
+std::string TimeName(const SYSTEMTIME& t, const std::string& suffix) {
+    char name[48];
+    snprintf(name, sizeof(name), "rec-%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+             t.wSecond);
+    return name + suffix + ".tasinputs";
+}
+
 // =====================================================================================
-// Recording (game thread only)
+// The recorder (game thread only)
 // =====================================================================================
+// It writes what the game received, frame by frame. A recording uses it for your own input; a
+// replay uses it too, for the input it hands over (the "shadow" file, see replay.h), so a take
+// over only has to switch where the input comes from.
 
 FILE* g_file = nullptr;
+std::wstring g_filePath;      // where the open file is being written
+std::string g_finalName;      // the name it gets when it's closed (a branch is renamed then)
+bool g_isShadow = false;      // a replay's own recording that wasn't taken over: deleted when closed
+std::string g_branchOf;       // a branch: the recording it was replayed from
 bool g_frameRunning = false;  // a recorded frame has started (its checkpoint is written)
 uint32_t g_frame = 0;         // the recorded (or replayed) frame that's running now
 std::vector<Event> g_events;  // inputs delivered during the running frame
@@ -206,13 +263,13 @@ void FlushFrame() {
 }
 
 // The state at the start of a frame, before the world ticks: where a replay checks it's in sync.
-void WriteCheckpoint() {
+// `p` is read once per frame by the caller (a replay compares the same snapshot).
+void WriteCheckpoint(const game::PlayerSnapshot& p) {
     float fps = determinism::EffectiveFps();
     if (fps != g_writtenFps) {
         fprintf(g_file, "fps %u %.9g\n", g_frame, fps);  // the fixed step's fps changed (a bind)
         g_writtenFps = fps;
     }
-    game::PlayerSnapshot p = game::ReadPlayer();
     if (!p.valid) {
         fprintf(g_file, "check %u -\n", g_frame);
         return;
@@ -222,44 +279,37 @@ void WriteCheckpoint() {
             determinism::RandHash());
 }
 
-void FinishRecording(const char* why) {
-    if (g_file) {
-        uint32_t frames = g_frameRunning ? g_frame + 1 : 0;
-        fprintf(g_file, "end=%u\n# stopped: %s\n", frames, why);
-        fclose(g_file);
-        g_file = nullptr;
-        LOG("Recording stopped (%s): %u frames, %s", why, frames, g_lastFile);
-        char toast[96];
-        snprintf(toast, sizeof(toast), "Recording saved: %u frames", frames);
-        overlay::Toast(toast);
+// Flush to disk about once a second, so a crash doesn't lose the recording.
+void MaybeFlushToDisk() {
+    if (++g_framesSinceFlush >= 60) {
+        fflush(g_file);
+        g_framesSinceFlush = 0;
     }
-    g_frameRunning = false;
-    g_events.clear();
-    g_mode = Mode::Idle;
-    determinism::SetForcedForInputs(false);
 }
 
-void StartRecording() {
+// Opens replays\<fileName> for writing. The writer starts over at frame 0.
+bool OpenOutput(const std::string& fileName) {
     std::wstring dir = ReplayDir();
     CreateDirectoryW(dir.c_str(), nullptr);
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    char name[96];
-    snprintf(name, sizeof(name), "rec-%04d%02d%02d-%02d%02d%02d.tasinputs", t.wYear, t.wMonth, t.wDay, t.wHour,
-             t.wMinute, t.wSecond);
-    std::wstring path = dir + L"\\" + Widen(name);
-    if (_wfopen_s(&g_file, path.c_str(), L"w") || !g_file) {
+    g_filePath = dir + L"\\" + Widen(fileName);
+    if (_wfopen_s(&g_file, g_filePath.c_str(), L"w") || !g_file) {
         g_file = nullptr;
-        LOG("Could not create recording %s", name);
-        overlay::Toast("Could not create the recording file (see log)");
-        g_mode = Mode::Idle;
-        determinism::SetForcedForInputs(false);
-        return;
+        LOG("Could not create %s", fileName.c_str());
+        return false;
     }
-    g_lastFileReady = false;
-    strcpy_s(g_lastFile, name);
-    g_lastFileReady = true;
+    g_frame = 0;
+    g_frameRunning = false;
+    g_events.clear();
+    std::memset(g_keyRead, 0, sizeof(g_keyRead));
+    std::memset(g_writtenKeys, 0, sizeof(g_writtenKeys));
+    g_cursorRead = g_cursorWritten = false;
+    g_writtenFps = 0.0f;
+    g_framesSinceFlush = 0;
+    return true;
+}
 
+// The header: where and how the recording starts (frame 0, right after the load's reseed).
+void WriteHeader(const SYSTEMTIME& t) {
     game::PlayerSnapshot p = game::ReadPlayer();
     uint32_t loadCalls = 0, loadHash = 0;
     bool loadKnown = determinism::LastLoadRng(loadCalls, loadHash);
@@ -284,19 +334,72 @@ void StartRecording() {
             "# \"keys <frame> <vk>:<state> ...\" = what the game's direct keyboard reads saw, from that frame on.\n"
             "# \"cursor <frame> x y\" = the cursor position, from that frame on.\n"
             "# \"fps <frame> <fps>\" = the fixed step's fps, from that frame on.\n"
-            "# \"check <frame> pos(3) vel(3) yaw pitch randhash\" = the state at the frame's start.\n");
+            "# \"check <frame> pos(3) vel(3) yaw pitch randhash\" = the state at the frame's start.\n"
+            "# \"branch=<file> <frame>\" = a take over: the frames before it were replayed from that file.\n");
+}
 
-    g_frame = 0;
+// Closes the open file. Kept: it gets its end line and its final name (a branch is renamed
+// from .part). Not kept (a replay's own recording without a take over): deleted.
+// Returns the number of frames it had.
+uint32_t CloseOutput(bool keep, const char* why) {
+    if (!g_file) {
+        g_isShadow = false;
+        g_frameRunning = false;
+        g_events.clear();
+        return 0;
+    }
+    uint32_t frames = g_frameRunning ? g_frame + 1 : 0;
+    if (keep) fprintf(g_file, "end=%u\n# stopped: %s\n", frames, why);
+    fclose(g_file);
+    g_file = nullptr;
+    if (!keep) {
+        DeleteFileW(g_filePath.c_str());
+    } else {
+        std::wstring finalPath = ReplayDir() + L"\\" + Widen(g_finalName);
+        if (finalPath != g_filePath && !MoveFileW(g_filePath.c_str(), finalPath.c_str())) {
+            LOG("Could not rename the recording to %s (error %lu); it's still the .part file", g_finalName.c_str(),
+                GetLastError());
+        }
+    }
+    g_isShadow = false;
     g_frameRunning = false;
     g_events.clear();
-    std::memset(g_keyRead, 0, sizeof(g_keyRead));
-    std::memset(g_writtenKeys, 0, sizeof(g_writtenKeys));
-    g_cursorRead = g_cursorWritten = false;
-    g_writtenFps = 0.0f;
-    g_framesSinceFlush = 0;
+    return frames;
+}
+
+void FinishRecording(const char* why) {
+    if (g_file) {
+        uint32_t frames = CloseOutput(true, why);
+        LOG("Recording stopped (%s): %u frames, %s", why, frames, g_finalName.c_str());
+        char toast[96];
+        snprintf(toast, sizeof(toast), "%s saved: %u frames", g_branchOf.empty() ? "Recording" : "Branch", frames);
+        overlay::Toast(toast);
+    }
+    g_frameRunning = false;
+    g_events.clear();
+    g_mode = Mode::Idle;
+    determinism::SetForcedForInputs(false);
+}
+
+void StartRecording() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::string name = TimeName(t, "");
+    if (!OpenOutput(name)) {
+        overlay::Toast("Could not create the recording file (see log)");
+        g_mode = Mode::Idle;
+        determinism::SetForcedForInputs(false);
+        return;
+    }
+    g_finalName = name;
+    g_isShadow = false;
+    g_branchOf.clear();
+    SetLastFile(name);
+    WriteHeader(t);
     g_framesSoFar = 0;
+    SetStatus([](ReplayStatus& s) { s.takeOverFrame = -1; });  // not a branch
     g_mode = Mode::Recording;
-    LOG("Recording started: %s (map %s)", name, game::LevelName().c_str());
+    LOG("Recording started: %s (map %s)", name.c_str(), game::LevelName().c_str());
     overlay::Toast("Recording");
 }
 
@@ -307,13 +410,9 @@ void OnFrameRecording() {
         ++g_frame;
     }
     g_frameRunning = true;
-    WriteCheckpoint();
+    WriteCheckpoint(game::ReadPlayer());
     g_framesSoFar = g_frame + 1;
-    // Flush about once a second so a crash doesn't lose the recording.
-    if (++g_framesSinceFlush >= 60) {
-        fflush(g_file);
-        g_framesSinceFlush = 0;
-    }
+    MaybeFlushToDisk();
 }
 
 // =====================================================================================
@@ -344,6 +443,10 @@ struct Recording {
     std::vector<std::pair<uint32_t, POINT>> cursor;  // changes, by frame
     std::vector<std::pair<uint32_t, float>> fpsChanges;
     std::vector<Checkpoint> checks;  // [frame]
+    // Every keyboard key and mouse button with its FName index (virtual key, name), for the held
+    // keys at the end of a replay or a take over. Built here because the first name lookup
+    // reads the whole name table, too slow for the game thread.
+    std::vector<std::pair<int, int32_t>> keyNames;
 };
 
 // Turns "K SpaceBar Pressed a=0.5 c=1 g" into an Event. False (with a reason) if it can't.
@@ -549,6 +652,23 @@ std::shared_ptr<Recording> LoadRecording(const std::string& file, std::string& e
     std::stable_sort(rec->keys.begin(), rec->keys.end(), byFrame);
     std::stable_sort(rec->cursor.begin(), rec->cursor.end(), byFrame);
     std::stable_sort(rec->fpsChanges.begin(), rec->fpsChanges.end(), byFrame);
+
+    std::string unknown;
+    for (int vk = 1; vk < 255; ++vk) {
+        std::string name = UnrealKeyName(vk);
+        if (name.empty()) continue;
+        int32_t index = game::FindName(name);
+        if (index >= 0) {
+            rec->keyNames.emplace_back(vk, index);
+        } else {
+            unknown += " " + name;
+        }
+    }
+    static bool unknownLogged = false;  // hotkey thread only
+    if (!unknown.empty() && !unknownLogged) {
+        unknownLogged = true;
+        LOG("Replay: key names the game doesn't have (left out of the held-key check):%s", unknown.c_str());
+    }
     return rec;
 }
 
@@ -591,10 +711,6 @@ std::mutex g_pendingLock;
 std::shared_ptr<const Recording> g_pending;  // loaded and armed, waiting for a load
 std::shared_ptr<const Recording> g_playing;  // game thread only
 
-// The parts of the status the panel reads.
-std::mutex g_statusLock;
-ReplayStatus g_status;
-
 // Game thread replay state.
 bool g_replayStarted = false;
 size_t g_keyIndex = 0, g_cursorIndex = 0, g_fpsIndex = 0;  // next change to apply, per track
@@ -602,13 +718,16 @@ short g_replayKeys[256]{};
 bool g_haveCursor = false;
 POINT g_replayCursor{};
 std::set<std::pair<int32_t, int32_t>> g_heldKeys;  // keys the replay has pressed and not released
-std::vector<Event> g_releaseQueue;  // releases for keys still held when a replay ended
 int32_t g_rngDriftFrame = -1, g_desyncFrame = -1;
 
-void SetStatus(const std::function<void(ReplayStatus&)>& change) {
-    std::lock_guard lock(g_statusLock);
-    change(g_status);
-}
+// Key events for the next UWindowsClient::Tick: the held-key fixes after a replay ends or is
+// taken over (see ReconcileHeldKeys).
+std::vector<Event> g_inputQueue;
+// Keys ReconcileHeldKeys pressed, with the engine frame it happened on. A key you pressed while
+// the game was paused is still in Windows' message queue, so the game's own Pressed for it comes
+// a frame later. That second press is dropped (see DropDuplicatePress).
+std::map<std::pair<int32_t, int32_t>, uint32_t> g_syntheticPresses;
+constexpr uint32_t kDuplicatePressFrames = 5;
 
 // The fps the recording used on a frame (from its "fps" lines, else its header).
 float FpsAt(const Recording& rec, uint32_t frame) {
@@ -620,9 +739,64 @@ float FpsAt(const Recording& rec, uint32_t frame) {
     return fps;
 }
 
+// When a replay hands control back (it ended, or you took over), the game still holds the keys
+// the replay pressed, and doesn't know about the keys you're holding: their real presses were
+// kept from it during the replay. This brings the game in line with your keyboard and mouse:
+// a Released for each key the replay holds that you don't, a Pressed for each key you hold
+// that the replay doesn't. Gamepad buttons can't be read here, so they're always released.
+// The events go to the game at the next UWindowsClient::Tick.
+void ReconcileHeldKeys(const Recording& rec, const char* when) {
+    std::set<std::pair<int32_t, int32_t>> down;
+    for (const auto& [vk, name] : rec.keyNames) {
+        if (input::PhysicallyDown(vk) && !IsOurKey(name)) down.insert({name, 0});
+    }
+    std::string released, pressed;
+    for (const auto& key : g_heldKeys) {
+        if (down.count(key)) continue;  // held in the game and by you: nothing to do
+        g_inputQueue.push_back(Event{'K', 0, key.first, key.second, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+        released += " " + game::NameText(key.first);
+    }
+    uint32_t now = determinism::FrameCounter();
+    for (const auto& key : down) {
+        if (g_heldKeys.count(key)) continue;
+        g_inputQueue.push_back(Event{'K', 0, key.first, key.second, 0, 1.0f, 0.0f, 0.0f, 0, 0});
+        g_syntheticPresses[key] = now;
+        pressed += " " + game::NameText(key.first);
+    }
+    g_heldKeys.clear();
+    if (!released.empty() || !pressed.empty()) {
+        LOG("Held keys (%s): released%s; pressed%s", when, released.empty() ? " none" : released.c_str(),
+            pressed.empty() ? " none" : pressed.c_str());
+    }
+}
+
+// A real Pressed for a key ReconcileHeldKeys pressed a moment ago: the game already has it.
+bool DropDuplicatePress(const Event& e) {
+    uint32_t now = determinism::FrameCounter();
+    for (auto it = g_syntheticPresses.begin(); it != g_syntheticPresses.end();) {
+        it = now - it->second > kDuplicatePressFrames ? g_syntheticPresses.erase(it) : std::next(it);
+    }
+    auto found = g_syntheticPresses.find({e.name, e.nameNumber});
+    if (found == g_syntheticPresses.end()) return false;
+    if (e.event == 1) {  // released: the window ends, and the release goes through
+        g_syntheticPresses.erase(found);
+        return false;
+    }
+    if (e.event != 0) return false;  // repeats go through
+    g_syntheticPresses.erase(found);
+    LOG("Dropped a second press of %s (already pressed when the replay handed over)", game::NameText(e.name).c_str());
+    return true;
+}
+
+// An event the replay (or a held-key fix) handed to the game: the replay's own recording notes it.
+void NoteInjected(const Event& e) {
+    if (g_file && g_frameRunning) g_events.push_back(e);
+}
+
 void FinishReplay(const char* why) {
     if (!g_playing) return;
-    uint32_t frames = g_playing->frames;
+    std::shared_ptr<const Recording> rec = g_playing;
+    uint32_t frames = rec->frames;
     LOG("Replay stopped (%s) at frame %u of %u: %s", why, g_frame, frames,
         g_desyncFrame >= 0     ? ("player desync from frame " + std::to_string(g_desyncFrame)).c_str()
         : g_rngDriftFrame >= 0 ? ("in sync (random numbers drift from frame " + std::to_string(g_rngDriftFrame) + ")").c_str()
@@ -634,13 +808,11 @@ void FinishReplay(const char* why) {
         snprintf(toast, sizeof(toast), "Replay ended: in sync (%u frames)", g_frame);
     }
     overlay::Toast(toast);
-    // Keys the replay still holds would stay "pressed" in the game: release them next frame.
-    for (const auto& [name, number] : g_heldKeys) {
-        g_releaseQueue.push_back(Event{'K', 0, name, number, 1, 1.0f, 0.0f, 0.0f, 0, 0});
-    }
-    g_heldKeys.clear();
+    CloseOutput(false, why);  // no take over: the replay's own recording isn't needed
+    ReconcileHeldKeys(*rec, "the replay ended");
     g_playing.reset();
     g_replayStarted = false;
+    g_takeOverRequested = false;
     SetStatus([&](ReplayStatus& s) { s.finished = true; });
     determinism::SetFpsOverride(0.0f);
     determinism::SetForcedForInputs(false);
@@ -661,6 +833,7 @@ void StartReplay() {
     const Recording& rec = *g_playing;
     g_frame = 0;
     g_replayStarted = false;
+    g_takeOverRequested = false;
     g_keyIndex = g_cursorIndex = g_fpsIndex = 0;
     std::memset(g_replayKeys, 0, sizeof(g_replayKeys));
     g_haveCursor = false;
@@ -689,15 +862,27 @@ void StartReplay() {
         s.frames = rec.frames;
         s.warning = warning;
     });
+
+    // The replay's own recording (see replay.h): only kept if you take over.
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::string shadow = TimeName(t, "-replay") + ".part";
+    if (OpenOutput(shadow)) {
+        g_finalName.clear();
+        g_isShadow = true;
+        g_branchOf.clear();
+        WriteHeader(t);
+    } else {
+        LOG("Replay: can't write its own recording, so it can't be taken over");
+    }
     g_mode = Mode::Replaying;
     LOG("Replay started: %s (%u frames, map %s)", rec.file.c_str(), rec.frames, rec.map.c_str());
     overlay::Toast("Replaying");
 }
 
-// Compares the game's state at the start of a frame with the recording's checkpoint.
-void CompareCheckpoint(const Checkpoint& c) {
+// Compares the game's state at the start of a frame (`p`) with the recording's checkpoint.
+void CompareCheckpoint(const Checkpoint& c, const game::PlayerSnapshot& p) {
     if (!c.present) return;
-    game::PlayerSnapshot p = game::ReadPlayer();
     if (g_rngDriftFrame < 0 && c.valid && determinism::RandHash() != c.hash) {
         g_rngDriftFrame = int32_t(g_frame);
         LOG("Replay: random numbers differ from frame %u on (the player may still be in sync)", g_frame);
@@ -723,19 +908,78 @@ void CompareCheckpoint(const Checkpoint& c) {
     }
 }
 
-void OnFrameReplaying() {
+// Take over at the frame that's starting now (g_frame): from here on the game gets your real
+// input, and the replay's own recording carries on as an ordinary recording. Its frames so far
+// are what the replay handed over and what this run did, so replaying the new file repeats this
+// run exactly. False if there's no file to carry on with (the replay then goes on as before).
+bool TakeOverNow(const Recording& rec, bool atEnd) {
+    if (!g_file) {
+        LOG("Take over: not possible, the replay couldn't write its own recording");
+        overlay::Toast("Can't take over (see log)");
+        return false;
+    }
+    uint32_t first = g_frame;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    g_finalName = TimeName(t, "-from" + std::to_string(first));
+    g_branchOf = rec.file;
+    g_isShadow = false;
+    // A marker in the text, so you can see where your own input starts.
+    fprintf(g_file, "# ---- Taken over%s: frames before %u were replayed from %s, your own input from frame %u on ----\n",
+            atEnd ? " at the replay's end" : "", first, rec.file.c_str(), first);
+    fprintf(g_file, "branch=%s %u\n", rec.file.c_str(), first);
+    if (g_desyncFrame >= 0) {
+        LOG("Take over: the replay was out of sync from frame %d; the new recording follows this run, not %s",
+            g_desyncFrame, rec.file.c_str());
+    }
+    ReconcileHeldKeys(rec, "taking over");
+    // The writer goes on as it was: the keys, cursor and fps it wrote last are what the replay
+    // answered, so from here on only real changes get written.
+    g_playing.reset();
+    g_replayStarted = false;
+    determinism::SetFpsOverride(0.0f);  // from the next frame the fps follows the cap again (the replayed binds set it)
+    g_mode = Mode::Recording;           // the determinism settings stay forced: it's a recording now
+    SetLastFile(g_finalName);
+    g_frameRunning = true;
+    WriteCheckpoint(game::ReadPlayer());  // the first frame of your own input
+    g_framesSoFar = first + 1;
+    SetStatus([&](ReplayStatus& s) {
+        s.frame = first;
+        s.takeOverFrame = int32_t(first);
+        s.finished = false;
+    });
+    LOG("Taken over at frame %u%s: recording %s", first, atEnd ? " (the replay's end)" : "", g_finalName.c_str());
+    char toast[96];
+    snprintf(toast, sizeof(toast), "Taken over at frame %u: recording", first);
+    overlay::Toast(toast);
+    return true;
+}
+
+void OnFrameReplaying(bool takeOverAsked) {
     if (!g_playing) return;
-    const Recording& rec = *g_playing;
+    std::shared_ptr<const Recording> keep = g_playing;  // TakeOverNow and FinishReplay let go of g_playing
+    const Recording& rec = *keep;
     if (g_replayStarted) {
+        FlushFrame();  // the replay's own recording: what the frame that just ended got
         ++g_frame;
     } else {
         g_replayStarted = true;
     }
-    if (g_frame >= rec.frames) {
+    bool atEnd = g_frame >= rec.frames;
+    if (takeOverAsked || (atEnd && g_takeOverAtEnd.load() == 1)) {
+        if (TakeOverNow(rec, atEnd && !takeOverAsked)) return;
+    }
+    if (atEnd) {
         FinishReplay("finished");
         return;
     }
-    CompareCheckpoint(rec.checks[g_frame]);
+    game::PlayerSnapshot p = game::ReadPlayer();
+    CompareCheckpoint(rec.checks[g_frame], p);
+    g_frameRunning = true;
+    if (g_file) {
+        WriteCheckpoint(p);
+        MaybeFlushToDisk();
+    }
     // Bring the keyboard and cursor answers up to this frame.
     while (g_keyIndex < rec.keys.size() && rec.keys[g_keyIndex].first <= g_frame) {
         std::memset(g_replayKeys, 0, sizeof(g_replayKeys));
@@ -788,6 +1032,19 @@ void Stop() {
     if (g_mode != Mode::Idle) g_stopRequested = true;
 }
 
+void TakeOver() {
+    if (g_mode != Mode::Replaying) {
+        overlay::Toast("No replay to take over");
+        return;
+    }
+    g_takeOverRequested = true;
+    overlay::Toast("Taking over at the next frame");
+}
+
+bool TakeOverPending() { return g_takeOverRequested && g_mode == Mode::Replaying; }
+bool TakeOverAtEnd() { return g_takeOverAtEnd.load() == 1; }
+void ToggleTakeOverAtEnd() { g_takeOverAtEnd = g_takeOverAtEnd.load() == 1 ? 0 : 1; }
+
 std::string LastFile() { return g_lastFileReady ? std::string(g_lastFile) : std::string(); }
 uint32_t RecordedFrames() { return g_framesSoFar; }
 
@@ -811,6 +1068,11 @@ ReplayStatus Status() {
 }
 
 void Tick() {
+    if (g_takeOverAtEnd.load() < 0) {  // first call: the setting's starting value
+        int on = settings::GetString(L"Replay", L"TakeOverAtEnd", L"0") != L"0" ? 1 : 0;
+        int unread = -1;
+        g_takeOverAtEnd.compare_exchange_strong(unread, on);
+    }
     if (!g_replayRequested.exchange(false)) return;
     Mode mode = g_mode;
     if (mode == Mode::ArmedReplay) {
@@ -907,15 +1169,23 @@ void OnFrame() {
             default: break;
         }
     }
-    if (g_mode == Mode::Recording) OnFrameRecording();
-    if (g_mode == Mode::Replaying) OnFrameReplaying();
+    switch (g_mode.load()) {
+        case Mode::Recording: OnFrameRecording(); break;
+        // A take over switches to recording in there, and handles that frame completely.
+        case Mode::Replaying: OnFrameReplaying(g_takeOverRequested.exchange(false)); break;
+        default: break;
+    }
 }
 
 void OnClientTick() {
-    // Releases for keys a finished replay left pressed.
-    if (!g_releaseQueue.empty()) {
-        for (const Event& e : g_releaseQueue) input::Inject(e);
-        g_releaseQueue.clear();
+    // Held-key fixes from a replay that ended or was taken over. After a take over they're the
+    // first events of the recording's frame, so replaying it hands them over at this same spot.
+    if (!g_inputQueue.empty()) {
+        for (const Event& e : g_inputQueue) {
+            input::Inject(e);
+            NoteInjected(e);
+        }
+        g_inputQueue.clear();
     }
     if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
     if (g_frame >= g_playing->events.size()) return;
@@ -925,10 +1195,12 @@ void OnClientTick() {
             if (e.event == 1) g_heldKeys.erase({e.name, e.nameNumber});
         }
         input::Inject(e);
+        NoteInjected(e);
     }
 }
 
 bool HandleRealEvent(const Event& event) {
+    if (event.kind == 'K' && !g_syntheticPresses.empty() && DropDuplicatePress(event)) return false;
     Mode mode = g_mode;
     if (mode == Mode::Idle) return true;
     // While replaying, only the recording speaks: every real event is kept from the game
@@ -942,14 +1214,15 @@ bool HandleRealEvent(const Event& event) {
     return true;
 }
 
+// The game's direct reads, noted for the open file (a recording, or a replay's own recording).
 void NoteKeyRead(int virtualKey, short result) {
-    if (g_mode != Mode::Recording || virtualKey < 0 || virtualKey > 255 || g_keyRead[virtualKey]) return;
+    if (!g_file || !g_frameRunning || virtualKey < 0 || virtualKey > 255 || g_keyRead[virtualKey]) return;
     g_keyRead[virtualKey] = true;
     g_keys[virtualKey] = result;
 }
 
 void NoteCursorRead(long x, long y) {
-    if (g_mode != Mode::Recording || g_cursorRead) return;
+    if (!g_file || !g_frameRunning || g_cursorRead) return;
     g_cursorRead = true;
     g_cursor = {x, y};
 }
@@ -970,9 +1243,14 @@ bool ReplayCursorRead(long& x, long& y) {
 void Shutdown() { Stop(); }
 
 void FinishAfterUnhook() {
+    // The hooks are off, so the game thread doesn't touch any of this any more.
     if (g_file) {
-        FlushFrame();
-        FinishRecording("TAShonored unloaded");
+        if (g_isShadow) {
+            CloseOutput(false, "TAShonored unloaded");  // a replay that wasn't taken over
+        } else {
+            FlushFrame();
+            FinishRecording("TAShonored unloaded");
+        }
     }
     g_playing.reset();
     g_mode = Mode::Idle;

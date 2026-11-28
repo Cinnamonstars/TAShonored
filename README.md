@@ -1,8 +1,8 @@
 # TAShonored
 
 A practice and TAS-style toolkit for **Dishonored (2012)** speedrunning: an in-game overlay
-with live movement and mana readouts, and later time control (slowdown, pause, frame advance),
-path trails, position save/load and input recording.
+with live movement and mana readouts, time control (slowdown, pause, frame advance), path
+trails and ghosts, position save/load, and input recording with exact replays.
 
 > **Practice only.** TAShonored is not allowed in leaderboard runs. While it's loaded it always
 > shows a `PRACTICE TOOL` watermark, so footage recorded with it can't be mistaken for a run.
@@ -42,7 +42,17 @@ path trails, position save/load and input recording.
   - Instant position save/load.
   - No-blind toggle.
   - Blink aim distance and height.
-- **Next:** input recording, then research into replays and determinism. See
+- **Milestone 5 (in testing):** input recording and replay.
+  - Record your inputs from a save load, then replay them from the same save. The game runs on a
+    fixed time step with reseeded random numbers, so replays repeat the run exactly. Checkpoints
+    on every frame show whether it stayed in sync.
+  - **Take over** a replay at any frame and keep playing yourself. The result is a new recording,
+    so you can redo just the part after a mistake.
+  - Recordings are plain text and can be edited in any text editor.
+  - Known limit: a rare one-frame wobble in an NPC animation job changes the random numbers.
+    Usually that doesn't affect the player, but once it moved the camera by one unit after a
+    landing.
+- **Next:** rewind (replay to a chosen frame, then take over) and the input editor. See
   [docs/roadmap.md](docs/roadmap.md) for the full plan.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
@@ -80,11 +90,29 @@ regen just 20 in total.
    can show only the blinks. These actions can also get keys in settings.ini (`ToggleTrail`,
    `ToggleNoBlind`, `ExportGhost`, `ImportGhost` = next ghost, `RestartAttempt`).
 
+5. Input recording (game patch 1.2), in the panel's **Input recording** section:
+   - **Record:** click *Record from the next load*, then load a save (a quicksave works). Recording
+     starts when the level is loaded and ends with *Stop* or at the next loading screen. Files go
+     to `%LOCALAPPDATA%\TAShonored\replays\`.
+   - **Replay:** pick a recording, click *Replay from the next load*, then load the **same save**.
+     While it plays, your keyboard and mouse don't reach the game, but pause, frame advance and
+     slow motion work. The panel shows the frame and whether it's still in sync.
+   - **Take over:** during a replay, click *Take over* (or press its key) and your own input
+     starts at the next frame. Typical use: pause at the frame you want, hold the keys you want
+     to be holding, take over, then advance or unpause. Keys the replay was holding are released
+     unless you're holding them too. The new recording (`rec-…-from<frame>.tasinputs`) has the
+     replayed frames followed by yours. With *Take over at the end* checked, a replay that reaches
+     its last frame keeps recording your input.
+   - While recording or replaying, the game runs on a fixed time step at your fps cap (fps binds
+     work), and F8 (load position) is off.
+   - These have no keys by default; set `RecordInputs`, `ReplayInputs`, `StopInputs` and
+     `TakeOver` in settings.ini to use keys.
+
 To move the panel, drag it with the same mouse button. The position is remembered.
 
 TAShonored keeps its files in `%LOCALAPPDATA%\TAShonored\`: the log (`TAShonored.log`, which says
-what happened if something goes wrong), the saved panel layout, and the copy of the DLL that the
-loader injects. That way the original DLL is never locked and can be updated while the game runs.
+what happened if something goes wrong), the settings, the saved panel layout, ghosts, input
+recordings, and the copy of the DLL that the loader injects. That way the original DLL is never locked and can be updated while the game runs.
 
 ## Building
 

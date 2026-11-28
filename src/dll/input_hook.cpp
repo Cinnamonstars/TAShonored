@@ -300,12 +300,14 @@ void NoteDirectRead(char api, void* caller) {
 // The game reads some keys directly every frame (modifiers, held mouse buttons). A recording
 // stores what these reads returned, so a replay can answer them the same way.
 // During a replay, the recording answers these reads instead of the real keyboard and cursor.
+// Whatever the game got is noted either way: a replay writes its own recording as it plays, so
+// it can be taken over (replay.cpp).
 SHORT WINAPI HookedGetKeyState(int key) {
     HookScope scope;
     SHORT result = g_origGetKeyState(key);
     if (OnGameThread()) {
         if (g_probeLog) NoteDirectRead('S', _ReturnAddress());
-        if (replay::ReplayKeyRead(key, result)) return result;
+        replay::ReplayKeyRead(key, result);  // replaces the result while replaying
         replay::NoteKeyRead(key, result);
     }
     return result;
@@ -316,7 +318,7 @@ SHORT WINAPI HookedGetAsyncKeyState(int key) {
     SHORT result = g_origGetAsyncKeyState(key);
     if (OnGameThread()) {
         if (g_probeLog) NoteDirectRead('Y', _ReturnAddress());
-        if (replay::ReplayKeyRead(key, result)) return result;
+        replay::ReplayKeyRead(key, result);
         replay::NoteKeyRead(key, result);
     }
     return result;
@@ -327,7 +329,7 @@ BOOL WINAPI HookedGetCursorPos(POINT* point) {
     BOOL ok = g_origGetCursorPos(point);
     if (OnGameThread()) {
         if (g_probeLog) NoteDirectRead('M', _ReturnAddress());
-        if (point && replay::ReplayCursorRead(point->x, point->y)) return TRUE;
+        if (point && replay::ReplayCursorRead(point->x, point->y)) ok = TRUE;
         if (ok && point) replay::NoteCursorRead(point->x, point->y);
     }
     return ok;
@@ -409,6 +411,13 @@ void WaitIdle() {
     if (!g_installed) return;
     while (g_threadsInHooks.load() > 0) Sleep(10);
     Sleep(100);  // let the last caller finish the few instructions after the counter
+}
+
+bool PhysicallyDown(int virtualKey) {
+    // The trampoline, not the hooked function: on the game thread the hook would answer with a
+    // replay's recorded state, or note the read in a recording.
+    GetKeyStateFn read = g_installed && g_origGetAsyncKeyState ? g_origGetAsyncKeyState : &GetAsyncKeyState;
+    return (read(virtualKey) & 0x8000) != 0;
 }
 
 bool Inject(const replay::Event& e) {

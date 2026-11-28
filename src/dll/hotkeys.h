@@ -29,7 +29,8 @@ enum class Action {
     RecordInputs,     // arm a recording (starts at the next load) / cancel / stop
     ReplayInputs,     // arm a replay of the selected recording (starts at the next load) / cancel / stop
     StopInputs,       // stop recording
-    Unload,         // Ctrl+End
+    TakeOver,         // during a replay: stop replaying and keep recording your own input from the next frame
+    Unload,        // Ctrl+End
     Count
 };
 

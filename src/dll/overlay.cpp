@@ -527,6 +527,13 @@ void DrawReplayResult(const replay::ReplayStatus& s) {
     if (!s.warning.empty()) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Note: %s", s.warning.c_str());
 }
 
+// The "take over at the end" checkbox: a replay that reaches its last frame keeps recording your
+// own input from there ([Replay] TakeOverAtEnd sets how it starts).
+void DrawTakeOverAtEnd() {
+    bool atEnd = replay::TakeOverAtEnd();
+    if (ImGui::Checkbox("Take over at the end##takeoverend", &atEnd)) replay::ToggleTakeOverAtEnd();
+}
+
 // Input recording and replay (milestone 5): arm, load a save, play (or watch), stop. The files
 // are plain text in %LOCALAPPDATA%\TAShonored\replays and can be edited in any text editor.
 void DrawInputSection(bool interactive) {
@@ -561,12 +568,17 @@ void DrawInputSection(bool interactive) {
             if (ImGui::Button(("Replay from the next load" + KeyHint(Action::ReplayInputs) + "##play").c_str())) {
                 replay::ToggleReplay();
             }
+            DrawTakeOverAtEnd();
             replay::ReplayStatus s = replay::Status();
             if (s.finished) {
                 ImGui::TextDisabled("Last replay: %s, %u of %u frames", s.file.c_str(), s.frame + 1, s.frames);
                 DrawReplayResult(s);
             } else if (!last.empty()) {
                 ImGui::TextDisabled("Last recording: replays\\%s (%u frames)", last.c_str(), replay::RecordedFrames());
+                if (s.takeOverFrame >= 0) {
+                    ImGui::TextDisabled("  a branch of %s, your own input from frame %d", s.file.c_str(),
+                                        s.takeOverFrame);
+                }
             }
             break;
         }
@@ -576,6 +588,7 @@ void DrawInputSection(bool interactive) {
                                s.file.c_str());
             ImGui::SameLine();
             if (ImGui::Button("Cancel##play")) replay::ToggleReplay();
+            DrawTakeOverAtEnd();
             break;
         }
         case replay::Mode::Replaying: {
@@ -583,8 +596,16 @@ void DrawInputSection(bool interactive) {
             ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "REPLAYING frame %u of %u", s.frame, s.frames);
             ImGui::SameLine();
             if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##playstop").c_str())) replay::Stop();
+            ImGui::SameLine();
+            if (replay::TakeOverPending()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "taking over at the next frame");
+            } else if (ImGui::Button(("Take over" + KeyHint(Action::TakeOver) + "##takeover").c_str())) {
+                replay::TakeOver();
+            }
             DrawReplayResult(s);
+            DrawTakeOverAtEnd();
             ImGui::TextDisabled("Your keyboard and mouse don't reach the game while it plays");
+            ImGui::TextDisabled("Take over: hold the keys you want, then take over (paused: it starts when you step)");
             break;
         }
         case replay::Mode::ArmedRecord:
@@ -599,6 +620,10 @@ void DrawInputSection(bool interactive) {
             ImGui::SameLine();
             if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##recstop").c_str())) replay::Stop();
             ImGui::TextDisabled("replays\\%s, ends by itself at the next loading screen", last.c_str());
+            if (replay::ReplayStatus s = replay::Status(); s.takeOverFrame >= 0) {
+                ImGui::TextDisabled("Branch of %s: replayed up to frame %d, your own input from there",
+                                    s.file.c_str(), s.takeOverFrame);
+            }
             break;
         }
     }

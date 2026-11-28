@@ -65,7 +65,7 @@ constexpr ActionInfo kActions[] = {
     {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
     {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"ToggleFixedStep", L""},
     {L"ReseedTrace", L""},           {L"RecordInputs", L""},          {L"ReplayInputs", L""},
-    {L"StopInputs", L""},
+    {L"StopInputs", L""},            {L"TakeOver", L""},
     {L"Unload", L"Ctrl+End"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
@@ -207,6 +207,7 @@ void Poll() {
             case Action::RecordInputs: replay::ToggleRecord(); break;
             case Action::ReplayInputs: replay::ToggleReplay(); break;
             case Action::StopInputs: replay::Stop(); break;
+            case Action::TakeOver: replay::TakeOver(); break;
             case Action::Unload: overlay::RequestUnload(); break;
             default: break;
         }

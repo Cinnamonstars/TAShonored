@@ -10,7 +10,8 @@ live in `CLAUDE.local.md` (not committed).
 - Output: `build/x86/bin/Release/TAShonored.dll` + `TAShonoredLoader.exe`.
 - The loader injects a copy (`%LOCALAPPDATA%\TAShonored\bin\TAShonored-<ticks>.dll`), so rebuilding
   works while the game runs. A link error "cannot open file" on the loader exe means a loader window is still open.
-- Runtime files live in `%LOCALAPPDATA%\TAShonored\`: `TAShonored.log`, and `layout.ini` (ImGui window positions).
+- Runtime files live in `%LOCALAPPDATA%\TAShonored\`: `TAShonored.log`, `layout.ini` (ImGui window
+  positions), `settings.ini`, `ghosts\`, `replays\` (input recordings) and `traces\`.
 
 ## Architecture
 
@@ -35,8 +36,9 @@ live in `CLAUDE.local.md` (not committed).
   `%LOCALAPPDATA%\TAShonored\settings.ini` ([Hotkeys], "Ctrl+End" syntax; modifiers must match
   exactly; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
   speed, Home 100%, End pause, Delete step (hold = repeat), F7/F8 save/load position, Ctrl+End
-  unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice) and
-  RestartAttempt have no key by default (they're panel buttons), but can be bound. The overlay
+  unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice),
+  RestartAttempt, ToggleFixedStep, ReseedTrace, RecordInputs, ReplayInputs, StopInputs and
+  TakeOver have no key by default (they're panel buttons), but can be bound. The overlay
   shows the labels from the settings file.
 - `src/dll/settings.cpp`: settings.ini access. Missing keys are written with their defaults.
 - `src/dll/world_draw.cpp`: projection from the camera POV (FRotationMatrix axes, horizontal FOV),
@@ -94,7 +96,31 @@ live in `CLAUDE.local.md` (not committed).
   (0x937270) runs jobs on a 0.9 ms real-time budget. Measured: hands-off runs identical for 900
   frames (L_TowerRtrn_Yard_P), 2 of 3 for 3438 frames (L_Bridge_Part1a_P); the remaining split
   is an NPC face job a frame early. Per-frame traces (with 3-level rand caller stacks) go to
-  `traces\`. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock.
+  `traces\`. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock, FixedStepFollowsCap
+  (the fixed step uses the engine's fps cap, so fps binds work; 1-1000 fps).
+- `src/dll/input_hook.cpp`: hooks the game viewport client's InputKey/InputAxis/InputChar
+  (FViewportClient vtable slots 6/8/10) and UWindowsClient::Tick, where a replay injects each
+  frame's events through the trampolines. It also hooks GetKeyState/GetAsyncKeyState/GetCursorPos
+  (game thread only): a recording notes their answers, and a replay supplies them. A depth counter
+  makes only outermost calls count. `PhysicallyDown` reads through the trampoline. [Replay]
+  InputLog=1 = probe logging.
+- `src/dll/replay.cpp`: Idle / ArmedRecord / Recording / ArmedReplay / Replaying. Frame 0 = the
+  first frame after a loading screen (determinism's load-end edge). A recording or replay ends at
+  the next loading screen.
+  - Arming forces fixed step, lockstep and reseed-on-load. F8 and the research controls are locked.
+  - `replays\*.tasinputs` is text: per-frame event lines, `keys`/`cursor`/`fps` change lines, and
+    a `check` line per frame (pos, vel, yaw, pitch, rand hash; compared exactly). Unknown lines are
+    skipped.
+  - A replay parses on the hotkey thread into a `shared_ptr<const Recording>`, drops all real
+    events, and runs each frame at the recorded fps.
+  - Every replay also records itself to a `.part` file (deleted without a take over).
+    **Take over** (hotkey/panel, or [Replay] TakeOverAtEnd) switches to real input at the next
+    frame. The same file goes on and is renamed `rec-…-from<N>.tasinputs`, with a `branch=` line.
+    Writing frames 0..N at once could exceed the lockstep valve.
+  - When a replay ends or is taken over, `ReconcileHeldKeys` compares the replay's held keys with
+    the physical keys and queues the Released/Pressed events (they're recorded after a take over).
+    A real Pressed within 5 frames of a synthetic one is dropped.
+  - TAShonored's own hotkeys never reach the game while armed or recording.
 - `src/dll/game.cpp`: version detection by SizeOfImage; per-version offsets; SEH-guarded reads.
 - `tools/UpkDump` (C#): unpacks LZO-compressed UE3 packages and decompiles UnrealScript (UELib).
 - `tools/probe` (Python): external read-only probes. They find GNames/GObjects, work out the object
@@ -140,6 +166,14 @@ live in `CLAUDE.local.md` (not committed).
   GFixedDeltaTime 0x11ED6B0 (double, 1/30 or -FPS=), GDeltaTime 0x11ED6B8, GCurrentTime 0x1389198,
   GSRandSeed 0x13891A8. -FIXEDSEED: srand(0) + GSRandSeed 0 at startup (0x5FF1E0); 0x576F10 also
   reseeds from QPC unless -FIXEDSEED. msvcr90 rand state is per thread (_tiddata+0x14).
+- Input: GEngine → GameViewport +0x48C (GameViewportClient). Its FViewportClient vtable is at
+  +0x38; slots 6/8/10 = InputKey 0x6BA1F0, InputAxis 0x6BA440, InputChar 0x6C18A0. FViewport* is
+  GameViewportClient.Viewport +0x40. UWindowsClient::Tick 0x9C9EA0 delivers all input on the game
+  thread: queued window messages first, then mouse polling. Messages are pumped at the end of a
+  frame and delivered in the next one. Direct reads every frame: GetKeyState (5 modifiers plus a
+  ~100-key scan that releases keys no longer down) and GetCursorPos x3. The loading screen waits
+  for "press any key" (bAlwaysAutoStart=false), so input during a load must pass.
+- Fps cap: GameEngine bSmoothFrameRate +0x2B8 mask 0x200, MaxSmoothedFrameRate +0x4A8 (float).
 - Mana regen (measured, matches tweak data): each cast sets countdown = 3 s and queues 20 regen.
   At 0 the game adds +1 every 0.1 s until the queue is empty, so the last cast decides. Blink costs 20.
 

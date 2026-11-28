@@ -14,6 +14,12 @@
 // the recorded events are handed to the game instead of your real input. Each frame is compared
 // with its checkpoint, so the panel can say whether the replay is still in sync, and if not,
 // from which frame.
+//
+// Take over: a replay also writes its own recording as it plays (the events it hands over, the
+// answers the game got, this run's checkpoints) to a temporary ".part" file. Taking over switches
+// the input source to your keyboard and mouse at the next frame and keeps writing the same file,
+// so the result is a new recording: the replayed frames, then your own play. Without a take over
+// the temporary file is deleted when the replay ends.
 namespace tas::replay {
 
 enum class Mode {
@@ -45,7 +51,11 @@ bool Busy();  // not idle: position load (F8) and the research controls are lock
 void ToggleRecord();  // idle -> armed, armed -> idle, recording -> stop
 void ToggleReplay();  // idle -> armed with the selected recording, armed -> idle, replaying -> stop
 void Stop();
-std::string LastFile();     // the last recording's file name (the folder is %LOCALAPPDATA%\TAShonored\replays)
+void TakeOver();          // replaying -> recording from the next frame (with your own input)
+bool TakeOverPending();   // asked for, waiting for the next frame (e.g. while paused)
+bool TakeOverAtEnd();     // a replay that reaches its last frame takes over by itself
+void ToggleTakeOverAtEnd();
+std::string LastFile();    // the last recording's file name (the folder is %LOCALAPPDATA%\TAShonored\replays)
 uint32_t RecordedFrames();  // frames so far in the current (or last) recording
 // The recordings in the replays folder, newest first. `rescan` reads the folder again.
 std::vector<std::string> Recordings(bool rescan);
@@ -60,6 +70,7 @@ struct ReplayStatus {
     float desyncDistance = 0.0f;      // how far off the player was there
     std::string warning;              // e.g. a different map or save than the recording's
     bool finished = false;            // the last replay ran to its end
+    int32_t takeOverFrame = -1;       // taken over: the first frame of your own input (-1 = not)
 };
 ReplayStatus Status();
 
