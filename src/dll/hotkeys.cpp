@@ -5,6 +5,7 @@
 #include <cwctype>
 #include <string>
 
+#include "determinism.h"
 #include "log.h"
 #include "noblind.h"
 #include "overlay.h"
@@ -61,7 +62,8 @@ constexpr ActionInfo kActions[] = {
     {L"Slower", L"PageDown"},        {L"ResetSpeed", L"Home"},        {L"Pause", L"End"},
     {L"Step", L"Delete"},            {L"SavePosition", L"F7"},        {L"LoadPosition", L"F8"},
     {L"ToggleTrail", L""},           {L"ToggleNoBlind", L""},         {L"ExportGhost", L""},
-    {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"Unload", L"Ctrl+End"},
+    {L"ImportGhost", L""},           {L"RestartAttempt", L""},        {L"ToggleFixedStep", L""},
+    {L"ReseedTrace", L""},           {L"Unload", L"Ctrl+End"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == size_t(Action::Count));
 
@@ -190,6 +192,8 @@ void Poll() {
                 trail::NewAttempt();
                 overlay::Toast("New attempt");
                 break;
+            case Action::ToggleFixedStep: determinism::ToggleFixedStep(); break;
+            case Action::ReseedTrace: determinism::ReseedAndTrace(); break;
             case Action::Unload: overlay::RequestUnload(); break;
             default: break;
         }

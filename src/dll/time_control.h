@@ -26,4 +26,14 @@ void StepFrame();     // while paused: run exactly one more frame
 void OnPresent();     // render thread, after each frame is shown: applies pause / ends a step
 void Tick();          // hotkey thread, every few ms: fallbacks if no frame gets shown
 
+// Fixed time step mode (determinism.cpp). Every frame then covers exactly `fixedDelta`
+// seconds of game time, and the engine skips its own frame limiter, so it would run as
+// fast as the GPU allows. Frame pacing, pause and frame advance happen here instead, at the
+// start of each engine frame on the game thread. Slow motion = longer real waits between frames.
+void SetFixedMode(bool on);
+// Game thread; may block while paused. `lockstepClock`: the game thread's QueryPerformanceCounter
+// stands still during the frame and moves exactly fixedDelta between frames (see the .cpp).
+void OnFixedFrame(double fixedDelta, bool lockstepClock);
+bool LockstepActive();
+
 }  // namespace tas::timectl

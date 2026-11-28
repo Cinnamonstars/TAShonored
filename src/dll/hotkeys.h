@@ -23,6 +23,8 @@ enum class Action {
     ExportGhost,
     ImportGhost,    // next ghost choice
     RestartAttempt,
+    ToggleFixedStep,  // research: the engine's fixed time step
+    ReseedTrace,      // research: reseed the random numbers and start a trace
     Unload,         // Ctrl+End
     Count
 };

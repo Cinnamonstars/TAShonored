@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 
+#include "determinism.h"
 #include "game.h"
 #include "hotkeys.h"
 #include "log.h"
@@ -444,6 +445,60 @@ void DrawPracticeSection(bool interactive) {
     }
 }
 
+// Research tools for exact replays: the engine's fixed time step and the random numbers.
+void DrawDeterminismSection(bool interactive) {
+    using hotkeys::Action;
+    if (!determinism::Available()) return;
+    ImGui::SeparatorText("Determinism (research)");
+
+    bool fixed = determinism::FixedStepOn();
+    if (ImGui::Checkbox(("Fixed time step" + KeyHint(Action::ToggleFixedStep) + "##fixed").c_str(), &fixed)) {
+        determinism::ToggleFixedStep();
+    }
+    ImGui::SameLine();
+    // Frame rates a fixed step can be set to (frames per game second).
+    static constexpr float kFpsChoices[] = {30.0f, 60.0f, 100.0f, 120.0f, 144.0f, 200.0f, 250.0f};
+    char current[16];
+    snprintf(current, sizeof(current), "%.0f fps", determinism::FixedStepFps());
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
+    if (ImGui::BeginCombo("##fixedfps", current)) {
+        if (!interactive) ImGui::CloseCurrentPopup();
+        for (float fps : kFpsChoices) {
+            char label[16];
+            snprintf(label, sizeof(label), "%.0f fps", fps);
+            if (ImGui::Selectable(label, fps == determinism::FixedStepFps())) determinism::SetFixedStepFps(fps);
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::Text("engine frame %.3f ms", determinism::LastDeltaMs());
+    bool lockstep = determinism::LockstepClock();
+    if (ImGui::Checkbox("Lockstep clock (game thread)", &lockstep)) determinism::ToggleLockstepClock();
+    ImGui::SameLine();
+    ImGui::TextDisabled(timectl::LockstepActive() ? "active" : "(works with the fixed step)");
+    if (determinism::LaunchedWithBenchmark()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "-BENCHMARK on the command line: always fixed");
+    }
+
+    determinism::RngInfo rng = determinism::Rng();
+    ImGui::Text("rand()  %u per frame on the game thread, %u on others", rng.gameCallsPerFrame,
+                rng.otherCallsPerFrame);
+    std::string lastSeed = rng.srandCalls ? " (last seed " + std::to_string(rng.lastSrandSeed) + ")" : "";
+    ImGui::Text("srand() %u call%s seen%s   -FIXEDSEED %s", rng.srandCalls, rng.srandCalls == 1 ? "" : "s",
+                lastSeed.c_str(), rng.launchedWithFixedSeed ? "yes" : "no");
+
+    bool onLoad = determinism::ReseedOnLoad();
+    if (ImGui::Checkbox("Reseed each load (start + end), trace after", &onLoad)) determinism::ToggleReseedOnLoad();
+    ImGui::SameLine();
+    if (ImGui::Button(("Now" + KeyHint(Action::ReseedTrace) + "##reseed").c_str())) determinism::ReseedAndTrace();
+    if (determinism::Tracing()) {
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "Tracing %.1f / %.0f s (seed %u): hands off",
+                           determinism::TraceSeconds(), determinism::TraceLength(), rng.seed);
+    } else if (std::string last = determinism::LastTraceFile(); !last.empty()) {
+        ImGui::TextDisabled("Last trace: traces\\%s", last.c_str());
+    }
+}
+
 // Always visible, even with the panel hidden, so footage recorded with the tool
 // loaded can never be mistaken for a legitimate run.
 void DrawWatermark() {
@@ -532,6 +587,7 @@ void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
                 DrawManaSection(p);
             }
             DrawPracticeSection(interactive);
+            DrawDeterminismSection(interactive);
         }
         ImGui::Separator();
         using hotkeys::Action;

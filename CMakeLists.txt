@@ -67,7 +67,8 @@ add_library(TAShonored SHARED
     src/dll/trail.cpp
     src/dll/practice.cpp
     src/dll/noblind.cpp
-    src/dll/savefiles.cpp)
+    src/dll/savefiles.cpp
+    src/dll/determinism.cpp)
 target_link_libraries(TAShonored PRIVATE imgui minhook d3d9)
 target_compile_definitions(TAShonored PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX

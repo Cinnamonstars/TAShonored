@@ -237,3 +237,161 @@ hooking its input code.
 
 A checkbox in ImGui is immediate mode too: you pass it a bool, it draws it, flips it when clicked
 and returns true. The tool then flips the real setting.
+
+## 8. Fixed time step and fixed seed (research, roadmap step 1)
+
+An exact replay needs two things to be the same every time: how long each frame is, and the
+random numbers. Unreal Engine 3 has an option for each. The question was whether Dishonored's
+build still has them.
+
+**Finding them without source code.** UE3 reads its command line options by name, and names are
+text in the exe. TAShonored's scripts search `Dishonored.exe` for the option names (as UTF-16,
+the engine's text format), then for code that uses each string's address (a *cross-reference*:
+with no ASLR the address appears as a plain 4-byte number in the instruction). A disassembler
+(capstone, a Python library) turns those bytes back into instructions. `-BENCHMARK`, `-FPS=` and
+`-FIXEDSEED` are all there.
+
+**The time step** (`appUpdateTimeAndHandleMaxTickRate`, 1.2 at 0x9DDA00, once per frame on the
+game thread):
+
+    if (GIsBenchmarking || GUseFixedTimeStep)  GDeltaTime = GFixedDeltaTime   // every frame equal
+    else                                       GDeltaTime = measured with QPC, then the fps cap waits
+
+- `GFixedDeltaTime` defaults to 1/30 s; `-FPS=N` makes it 1/N.
+- `GUseFixedTimeStep` is still read, but nothing in this build ever sets it (no command line
+  option). `-BENCHMARK` turns the fixed step on too, but it also changes other things (it
+  writes `benchmark.log`, among others).
+- So TAShonored writes `GUseFixedTimeStep` itself, at runtime, at the start of a frame
+  (`src/dll/determinism.cpp`). That needs no command line and can be switched off again.
+- In fixed mode the engine skips its frame limiter and runs as fast as the GPU allows: at 1/60
+  per frame and 300 real fps, the game would run 5x too fast. So `time_control.cpp` paces the
+  frames instead (`OnFixedFrame`): one frame every `fixedDelta / speed` real seconds. Pause and
+  frame advance hold the game thread there, at exact frame boundaries.
+
+**Random numbers.** The game uses two generators:
+- `rand()` from the C runtime (msvcr90.dll). UnrealScript's `Rand()` and `FRand()` end up here.
+  Its state is per *thread*: each thread has a `_tiddata` block, and the state is at +0x14
+  (`srand` writes the seed there; `rand` does `state = state * 214013 + 2531011`). A new thread
+  starts at state 1. So reseeding must happen *on the game thread*: TAShonored does it inside its
+  per-frame hook, which runs there.
+- `appSRand()`, the engine's own, with one global state `GSRandSeed` (0x13891A8).
+- At startup, `-FIXEDSEED` calls `srand(0)` and sets `GSRandSeed = 0`; without it both are seeded
+  from the clock. A second place (0x576F10) seeds `rand()` from the clock again unless
+  `-FIXEDSEED` (or `-BENCHMARK`) was given. When it runs is unknown: the `srand` hook logs every
+  call with its caller's address.
+
+**The test.** Two runs from the same load, without touching anything, should produce identical
+traces if the game is deterministic. A trace (`traces\trace-*.txt`) has one line per frame: frame
+length, `rand()` calls on the game thread and on others, a hash of every game-thread result,
+both RNG states, and the player's position, velocity and view. The first line that differs
+between two traces shows where the runs part ways.
+
+**First results** (2026-11-28, L_TowerRtrn_Yard_P, the same quicksave loaded twice, hands off, 15 s):
+- No `srand` calls at all during the loads. The game doesn't reseed on its own, so the
+  0x576F10 clock reseed isn't a problem here.
+- **Fixed step works:** 900 frames of exactly 16.666667 ms in both runs, and 15.0 s of real time.
+  Without it: 3726 vs 3725 frames, with different lengths from the very first frame.
+- **The reseed works**, but it's not enough. With the fixed step, the first frames are identical
+  in both runs (same `rand()` count, same results, same states). On frame 3 one run makes 96
+  `rand()` calls and the other 95, and from there both generators differ.
+- The game thread draws about 5,650 random numbers per *game second* at 60 fps *and* at 250 fps
+  (94 vs 23 per frame). So most of them come from something time-based (a fixed-rate update, or
+  spawn rates), not from something that runs once per frame.
+- The player stood still, so the position columns can't show the split yet.
+
+**Second run: who calls `rand()`.** Each trace line now lists the callers by *return address*
+(where `rand()` goes back to, inside the calling function). The first difference is on frame 2,
+at 0x401967: two calls in one run, one in the other. That address is inside a tiny shared helper,
+UE3's `appRandHelper(N)` at 0x401940 (a random whole number below N). Two more helpers show up
+the same way: `appFrand()` at 0x401090 (a random fraction 0..1) and `VRand()` at 0x402240 (a
+random direction, 3 calls). Lots of systems use these, so the helper's own address doesn't say
+who wanted the number.
+
+**Climbing the call stack.** Most functions start with `push ebp / mov ebp, esp`. After that,
+`[ebp]` holds the caller's `ebp` and `[ebp+4]` the address to return to in the caller: a linked
+list through the stack, the *frame pointer chain*. Following it two steps from our hook gives
+the helper's caller and the one above. Each pointer is checked to lie inside the thread's stack
+(from the TEB, the per-thread info block at `fs:[0]`), so a function that uses `ebp` for
+something else can't crash the walk. A function with inline `__asm` always gets a standard frame
+from the compiler, which is how the hook knows its own `ebp`.
+
+**Third run: it's the rats.** The first difference (frame 3) is `appRandHelper` called from
+0xC784D1, inside a virtual function at 0xC78450. Functions have no names in the exe, but their
+*field offsets* give them away: it reads `+0x294` (a float it adds the frame time to), `+0x2B0`
+(a counter), `+0x2E4` and a pointer at `+0x310` whose target has ints at `+0xBC` and `+0xC0`.
+Searching the reflection dump for a class with exactly those fields finds one: `DisRatSwarm`
+(`m_fTimeSinceSpawn`, `m_FramesUntilDetection`, `m_HiddenRatCount`, `m_pTweaks`), with
+`DisTweaks_RatSwarm.m_PawnDetectionCheckFrameInterval` / `...Randomness`. So the rat swarm's tick
+counts frames down to its next "is a pawn nearby?" check, then picks the next gap as
+`interval + random(randomness)`.
+
+In one run a swarm made its check one frame later. Its *first* countdown is set in another
+function (0xC6C8xx, the swarm's setup), and that one never shows up in the traces: it runs
+during the load, before the reseed at the end of the loading screen. So it draws from whatever
+state the previous play left behind. Fix to test: reseed when the loading screen *starts* too
+(or at the load's first `rand()` call, whichever comes first), and log how many random numbers
+each load uses. Two loads of the same save should then match.
+
+**Fourth run: identical.** Both loads drew exactly 1484 random numbers on the game thread, with
+the same results hash (FD86485C). The two 15 s traces after them match on every game-thread
+column for all 900 frames: frame lengths, `rand()` counts, results hash, both RNG states, the
+callers, and the player's position and view. 84,820 random numbers, all equal. Only the other
+threads' `rand()` counts differ (audio and the like), and so far they don't leak into the game
+thread.
+
+So with the fixed time step plus a reseed at the start and end of each load, Dishonored 1.2
+repeats itself exactly, *at least while nobody touches anything*, in one spot of one map. Still
+open: runs with input (that needs input recording and replay first), longer runs, other maps,
+and whether the other threads (PhysX, AI pathing, audio) ever feed back into the game.
+
+**Fifth run: 60 s in L_Bridge_Part1a_P.** The loads matched again (495 calls, same hash), and the
+traces match for 147 frames. On frame 148 a batch of 10 random numbers comes one frame later in
+one run. The call stack leads to code whose neighbouring strings are `eye_R_jnt`,
+`EyeControl_Left`, `BlinkBlender` and `Blink`: an NPC's *face* animation (eye blinks and eye
+movement), part of Arkane's own character component system (`ArkCpntType_Locomotion`,
+`ArkCpntType_FaceTo`, `ArkCpntType_Lookat`). The batch is one of seven command types in a queue
+that this component works through every frame, so the real question is why a command arrived a
+frame later, and the `rand()` stacks can't show who queued it.
+
+Face animation is the kind of thing an engine only updates while the character is *on screen*,
+and "was it drawn last frame" is set from the rendering thread, which runs on its own schedule.
+That would explain a one-frame wobble. Test: the exe still honours `-ONETHREAD`, which skips
+starting the rendering thread (`if (GIsClient && !ONETHREAD && cores > 1) StartRenderingThread()`
+at 0x9E34E5), so drawing happens on the game thread, in order. If the traces match with it, the
+rendering thread's timing is the cause.
+
+**Sixth run: not the rendering thread.** With `-ONETHREAD` (checked in the game's command line)
+three runs still split on the same face batch: at frame 148 in one run, 149 in the others, and
+two of them a frame apart again at frame 1103. Run 1 even matched the earlier *threaded* run A
+for 418 frames. So the batch lands on one frame or the next whether the rendering thread exists
+or not.
+
+**The real cause: a job queue on a time budget.** A wobble of exactly one frame, either way,
+points at code that reads the real clock. The face code's neighbourhood has one function that
+calls `QueryPerformanceCounter` twice (0x937250). It works through a queue of jobs and, before
+each one, checks the time: `budget = 0.0009 - (now - start)`, and it stops when the budget runs
+out. That's *time slicing*: at most 0.9 ms of jobs per frame, however many that turns out to be.
+On a fast frame one more job fits, and the face command behind it runs a frame earlier. No seed
+can fix that, because the deciding input is the CPU's speed at that moment.
+
+**Fix: a lockstep clock.** While the fixed step is on, the game thread's
+`QueryPerformanceCounter` (through our clock hook) stands still during a frame and moves exactly
+one fixed step between frames. The job queue then always sees 0 ms used, so every run does the
+same jobs per frame (it still has its own maximum job count). Other threads keep the normal
+clock. A clock that never moves would hang any code that *waits* for time to pass, so after
+0.25 s in one frame (a load, say) real time runs on from where it stood, and the next frame never
+starts below a value already handed out. The panel has a checkbox for it ("Lockstep clock"), on
+by default, `[Research] LockstepClock`.
+
+**Seventh run: better, not perfect.** With the lockstep clock, two of three 60 s runs matched
+for 3438 frames (57 s); the third still had the face batch a frame early, at 148. (One run's
+camera pitch moved by 10 units at frame 587: a touched mouse, not the game.) Best guess: the job
+queue is already in a different state when the load ends, because the load is one long
+game-thread "frame" (~2.5 s) and the lockstep valve hands it real time after 0.25 s. The queue
+(0x937270, called from 0x93AAD7) keeps its jobs at `+0x1C` (count at `+0x20`), takes them from
+the end, stops when a job reports it isn't done, and refills from a pending list at `+0x4`.
+
+**Where this was left (2026-11-28).** Good enough to build input recording and replay on:
+fixed step + reseed at load start and end + lockstep clock. The remaining split moves one NPC's
+eye-blink job by a frame. That changes every random number after it, but so far not the
+player. If replays drift, the traces show where, and this queue is the first suspect.

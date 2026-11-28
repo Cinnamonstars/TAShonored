@@ -82,6 +82,19 @@ live in `CLAUDE.local.md` (not committed).
 - `src/dll/practice.cpp`: position save/load via game::CaptureState/RestoreState (same map only).
 - `src/dll/noblind.cpp`: naked-asm MinHook detour at 0x6C5C0A that caps the fade overlay alpha
   [ebp-58h]. It runs after the game's own fade logic, unlike the CE table (see devlog section 5).
+- `src/dll/determinism.cpp`: research tools, 1.2 only. Hooks appUpdateTimeAndHandleMaxTickRate
+  (0x9DDA00, once per frame, game thread) and msvcr90 rand/srand (via the exe's import slots).
+  Fixed step = writes GUseFixedTimeStep/GFixedDeltaTime at frame start; the engine then skips its
+  limiter, so `timectl::OnFixedFrame` paces, pauses and steps there. Reseed = srand on the game
+  thread + GSRandSeed. "Reseed each load" reseeds at load start (the load's first game-thread
+  rand, or the loading flag) and at load end, then traces. Needed: actors made during the load
+  (e.g. DisRatSwarm's first m_FramesUntilDetection) draw random numbers. Lockstep clock
+  (`timectl`, fixed step only): the game thread's QPC stands still within a frame and moves one
+  step per frame (valve: real time after 0.25 s in one frame), because Arkane's job queue
+  (0x937270) runs jobs on a 0.9 ms real-time budget. Measured: hands-off runs identical for 900
+  frames (L_TowerRtrn_Yard_P), 2 of 3 for 3438 frames (L_Bridge_Part1a_P); the remaining split
+  is an NPC face job a frame early. Per-frame traces (with 3-level rand caller stacks) go to
+  `traces\`. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock.
 - `src/dll/game.cpp`: version detection by SizeOfImage; per-version offsets; SEH-guarded reads.
 - `tools/UpkDump` (C#): unpacks LZO-compressed UE3 packages and decompiles UnrealScript (UELib).
 - `tools/probe` (Python): external read-only probes. They find GNames/GObjects, work out the object
@@ -123,6 +136,10 @@ live in `CLAUDE.local.md` (not committed).
 - Fade (0x6C5B9A): alpha = clamp(Camera.FadeAmount). At 100% it also sets World+0x184 = 1 if
   Camera+0x3F4 > Engine+0x474 and World+0x180 > Engine+0x478. That flag's meaning is unknown and
   is a research lead for fade-based tricks.
+- Time/RNG globals: GIsBenchmarking 0x1380974, GUseFixedTimeStep 0x138922C (read, never set),
+  GFixedDeltaTime 0x11ED6B0 (double, 1/30 or -FPS=), GDeltaTime 0x11ED6B8, GCurrentTime 0x1389198,
+  GSRandSeed 0x13891A8. -FIXEDSEED: srand(0) + GSRandSeed 0 at startup (0x5FF1E0); 0x576F10 also
+  reseeds from QPC unless -FIXEDSEED. msvcr90 rand state is per thread (_tiddata+0x14).
 - Mana regen (measured, matches tweak data): each cast sets countdown = 3 s and queues 20 regen.
   At 0 the game adds +1 every 0.1 s until the queue is empty, so the last cast decides. Blink costs 20.
 

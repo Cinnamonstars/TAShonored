@@ -82,7 +82,46 @@ auto ReadClock(ReadReal readReal, Convert convert) {
     }
 }
 
+// --- Lockstep clock (fixed time step only) ---
+// Some game code measures *real* time inside a frame: Arkane's job queue runs queued jobs until
+// 0.9 ms have passed, so how much work a frame does depends on the CPU's speed at that moment.
+// With the lockstep clock, the game thread's QueryPerformanceCounter stands still during a frame
+// and moves exactly one fixed step between frames: such code then sees the same time every run.
+// Other threads keep the normal clock. Everything here except g_lockstepActive is only touched
+// by the game thread (its QPC calls and OnFixedFrame), so it needs no locking.
+std::atomic<bool> g_lockstepActive{false};
+DWORD g_lockstepThread = 0;
+double g_lockstepCounts = 0.0;   // what the game thread's QPC says this frame (as a double: no rounding drift)
+int64_t g_lockstepFrameReal = 0; // real QPC when this frame started
+int64_t g_lockstepMaxSeen = 0;   // the highest value handed out, so the clock never goes back
+constexpr double kLockstepGraceSeconds = 0.25;  // a frame longer than this (a load) lets time run again
+
+int64_t QpcFrequency() {
+    static const int64_t frequency = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    return frequency;
+}
+
+int64_t LockstepQpc() {
+    int64_t value = int64_t(g_lockstepCounts);
+    // Safety valve: code that waits for time to pass (with nothing else to wait for) would wait
+    // forever on a clock that stands still. After the grace period, real time runs on from here.
+    LARGE_INTEGER real;
+    g_origQpc(&real);
+    int64_t late = real.QuadPart - g_lockstepFrameReal - int64_t(kLockstepGraceSeconds * double(QpcFrequency()));
+    if (late > 0) value += late;
+    if (value > g_lockstepMaxSeen) g_lockstepMaxSeen = value;
+    return value;
+}
+
 BOOL WINAPI HookedQpc(LARGE_INTEGER* out) {
+    if (out && g_lockstepActive.load(std::memory_order_relaxed) && GetCurrentThreadId() == g_lockstepThread) {
+        out->QuadPart = LockstepQpc();
+        return TRUE;
+    }
     if (!out || g_identity.load(std::memory_order_relaxed)) return g_origQpc(out);
     BOOL ok = TRUE;
     out->QuadPart = ReadClock(
@@ -137,6 +176,12 @@ std::atomic<State> g_state{State::Running};
 std::atomic<int> g_presetIndex{0};
 double g_stateChangedAt = 0.0;  // real seconds
 
+// Fixed time step mode: pause and step are applied by OnFixedFrame (game thread) instead of
+// OnPresent (render thread). The render thread presents a frame while the game thread already
+// works on the next one, so OnPresent could swallow a step meant for the next frame.
+std::atomic<bool> g_fixedMode{false};
+double g_nextFixedFrame = 0.0;  // real time the next fixed-step frame may start (game thread only)
+
 void SetState(State s) {
     g_state = s;
     g_stateChangedAt = RealSeconds();
@@ -177,6 +222,7 @@ bool Install() {
 
 void Shutdown() {
     std::lock_guard lock(g_control);
+    g_lockstepActive = false;
     SetState(State::Running);
     ApplyClockSpeed(1.0);
 }
@@ -220,6 +266,7 @@ void StepFrame() {
 void OnPresent() {
     State s = g_state;
     if (s != State::PausePending && s != State::Stepping) return;  // fast path: nothing to do
+    if (g_fixedMode) return;  // OnFixedFrame handles it
     std::lock_guard lock(g_control);
     if (g_state == State::PausePending || g_state == State::Stepping) {
         ApplyClockSpeed(0.0);
@@ -230,6 +277,7 @@ void OnPresent() {
 void Tick() {
     State s = g_state;
     if (s != State::PausePending && s != State::Stepping) return;
+    if (g_fixedMode) return;  // the next engine frame applies it, however long a load takes
     std::lock_guard lock(g_control);
     // E.g. during a loading screen there may be no frame to wait for.
     if ((g_state == State::PausePending || g_state == State::Stepping) &&
@@ -237,6 +285,78 @@ void Tick() {
         ApplyClockSpeed(0.0);
         SetState(State::Paused);
     }
+}
+
+void SetFixedMode(bool on) {
+    g_fixedMode = on;
+    if (!on) g_lockstepActive = false;
+}
+
+bool LockstepActive() { return g_lockstepActive; }
+
+void OnFixedFrame(double fixedDelta, bool lockstepClock) {
+    // 1. Pause and frame advance, exactly at frame boundaries: hold the game thread here,
+    //    the way the engine's own limiter holds it while the clock is frozen in normal mode.
+    bool held = false;
+    for (;;) {
+        State s = g_state;
+        if (s == State::Running) break;
+        if (s == State::PausePending || s == State::Stepping) {
+            std::lock_guard lock(g_control);
+            if (g_state == State::PausePending) {
+                ApplyClockSpeed(0.0);
+                SetState(State::Paused);
+                continue;  // and wait below
+            }
+            if (g_state == State::Stepping) {
+                ApplyClockSpeed(0.0);
+                SetState(State::Paused);
+                held = true;
+                break;  // let exactly this one frame run
+            }
+            continue;
+        }
+        held = true;
+        Sleep(1);  // Paused (Shutdown() sets Running, so unloading always gets us out)
+    }
+
+    // 2. Pacing: one frame every fixedDelta / speed real seconds.
+    double now = RealSeconds();
+    // After a pause, a load or an alt-tab we're far behind: start over instead of catching up.
+    if (held || g_nextFixedFrame == 0.0 || now - g_nextFixedFrame > 0.1) g_nextFixedFrame = now;
+    while (now < g_nextFixedFrame) {
+        if (g_nextFixedFrame - now > 0.002) {
+            Sleep(1);  // coarse wait (about 1 ms, the game sets timeBeginPeriod)
+        } else {
+            YieldProcessor();  // the last 2 ms: spin, Sleep isn't precise enough
+        }
+        now = RealSeconds();
+    }
+    double speed = g_state == State::Running ? Speed() : 1.0;
+    g_nextFixedFrame += fixedDelta / speed;
+
+    // 3. Lockstep clock: one fixed step further for the frame that starts now.
+    if (!lockstepClock) {
+        g_lockstepActive = false;
+        return;
+    }
+    if (!g_lockstepActive || g_lockstepThread != GetCurrentThreadId()) {
+        // Start from the clock everyone else sees right now, so nothing jumps.
+        LARGE_INTEGER shared;
+        g_lockstepActive = false;  // so the call below reads the normal clock
+        HookedQpc(&shared);
+        g_lockstepThread = GetCurrentThreadId();
+        g_lockstepCounts = double(shared.QuadPart);
+        g_lockstepMaxSeen = shared.QuadPart;
+        g_lockstepActive = true;
+    } else {
+        g_lockstepCounts += fixedDelta * double(QpcFrequency());
+        // After a long frame the valve handed out later values: never go back below them.
+        if (g_lockstepCounts < double(g_lockstepMaxSeen)) g_lockstepCounts = double(g_lockstepMaxSeen);
+    }
+    LARGE_INTEGER real;
+    g_origQpc(&real);
+    g_lockstepFrameReal = real.QuadPart;
 }
 
 }  // namespace tas::timectl

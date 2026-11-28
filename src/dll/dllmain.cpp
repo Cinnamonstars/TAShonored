@@ -2,6 +2,7 @@
 
 #include <MinHook.h>
 
+#include "determinism.h"
 #include "game.h"
 #include "hotkeys.h"
 #include "log.h"
@@ -43,6 +44,7 @@ DWORD WINAPI MainThread(LPVOID) {
     tas::timectl::Install();  // optional: the overlay still works if this fails
     tas::noblind::Install();  // optional, 1.2 only
     tas::savefiles::Install();  // optional: lets the trail tell resets from save/load tricks
+    tas::determinism::Install();  // optional, 1.2 only: fixed time step and RNG research
 
     // This thread handles hotkeys from here on. It's independent of the game's
     // frames, so hotkeys keep working while the game is paused.
@@ -60,11 +62,13 @@ DWORD WINAPI MainThread(LPVOID) {
     // 5. unload the DLL. After this you can rebuild and inject again
     //    without restarting the game.
     tas::timectl::Shutdown();
+    tas::determinism::Shutdown();
     if (!tas::overlay::ShutdownOnRenderThread(2000)) {
         LOG("Render thread didn't respond (game minimized?), skipping overlay teardown");
     }
     MH_DisableHook(MH_ALL_HOOKS);
     tas::render::WaitIdle();
+    tas::determinism::WaitIdle();  // also puts the engine back on its normal time step
     MH_Uninitialize();
     LOG("Unloaded cleanly");
     tas::log::Shutdown();

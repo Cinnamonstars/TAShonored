@@ -26,7 +26,11 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 
 1. **Investigation:** read the scripts, find the object lists, generate the headers, test the
    time-step and seed options. *The first three are done (tools/UpkDump, tools/probe). The
-   time-step and seed options haven't been tested yet.*
+   time-step and seed options exist in the 1.2 exe; the panel's Determinism section switches
+   them at runtime and writes per-frame traces (devlog section 8). With the fixed step, a
+   reseed at the start and end of a load and the lockstep clock, hands-off runs from the same
+   save match for 15 s in one map and mostly for 57 of 60 s in another; one NPC face-animation
+   job still sometimes lands a frame early. Not yet tested with input.*
 2. **Foundation:** DLL plus overlay plus live readouts. *Done.*
 3. **Quick practice wins:** time control, position save/load, trails and ghosts, ability HUD.
    *Done, milestone 4 in testing.*
@@ -38,8 +42,9 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 - **Input recording:** capture at the engine's input layer each frame. The game reads the
   keyboard and mouse through DirectInput8 and gamepads through XInput.
 - **Exact replay:** UE3 isn't deterministic. Frame times vary, and RNG, PhysX physics and AI all
-  add variation. UE3 has a fixed-time-step mode and a fixed random seed option, but it's
-  unverified whether Dishonored's build still honors them. Even replays that only stay in sync
+  add variation. UE3 has a fixed-time-step mode and a fixed random seed option, and
+  Dishonored 1.2 still has both (devlog section 8). Hands-off runs repeat exactly when the load
+  is reseeded too; runs with input are the next test, once input recording exists. Even replays that only stay in sync
   within one room or one trick would be valuable. Ghost files already store the camera per point
   for this.
 - **Rewind:** the game has too much state for emulator-style rewind. Realistic versions: rewind
