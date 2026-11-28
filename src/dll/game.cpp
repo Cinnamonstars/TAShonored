@@ -329,11 +329,7 @@ MissionInfo ReadMission() {
         m.chapter = NameFromIndex(chapterName);
         m.valid = true;
     }
-    if (engine) {
-        Read(engine + 0x784, m.saveSlot);
-        Read(engine + 0x79C, m.pendingMissionStartSlot);
-        Read(engine + 0x70C, m.presenceChapter);
-    }
+    if (engine) Read(engine + 0x784, m.saveSlot);
     return m;
 }
 
@@ -385,15 +381,16 @@ int32_t CurrentMission() {
     return hub && MissionName(m.number + 1) ? m.number + 1 : m.number;
 }
 
-std::string BindingCommand(const char* name) {
-    if (!g_offsets) return {};
-    // PlayerController (pawn -> Controller) -> PlayerInput (+0x464). Input.Bindings is a TArray at
-    // +0x68, BaseBindings at +0x74. A KeyBind is 0x18 bytes: Name (FName) at +0, Command (FString:
-    // wchar_t data, count with the terminating 0, capacity) at +8.
+// The KeyBind in PlayerInput.Bindings (or BaseBindings) whose Name is `name`; 0 if none.
+// PlayerController (pawn -> Controller) -> PlayerInput (+0x464). Input.Bindings is a TArray at
+// +0x68, BaseBindings at +0x74. A KeyBind is 0x18 bytes: Name (FName) at +0, Command (FString:
+// wchar_t data, count including the terminating 0, capacity) at +8.
+static uintptr_t FindBinding(const char* name) {
+    if (!g_offsets) return 0;
     uintptr_t pawn = ReadPtr(g_base + g_offsets->playerPtr);
     uintptr_t controller = pawn ? ReadPtr(pawn + g_offsets->controller) : 0;
     uintptr_t input = controller ? ReadPtr(controller + 0x464) : 0;
-    if (!input) return {};
+    if (!input) return 0;
     for (uint32_t list : {0x68u, 0x74u}) {
         uintptr_t data = ReadPtr(input + list);
         int32_t count = 0;
@@ -401,18 +398,31 @@ std::string BindingCommand(const char* name) {
         for (int32_t i = 0; i < count; ++i) {
             uintptr_t bind = data + uintptr_t(i) * 0x18;
             int32_t nameIndex = -1;
-            if (!Read(bind, nameIndex) || _stricmp(NameFromIndex(nameIndex).c_str(), name) != 0) continue;
-            uintptr_t text = ReadPtr(bind + 8);
-            int32_t length = 0;
-            wchar_t command[64]{};
-            if (!text || !Read(bind + 12, length) || length <= 0) return {};
-            SafeCopy(command, text, sizeof(wchar_t) * size_t(std::min(length, 63)));
-            std::string result = list == 0x68 ? "Bindings: " : "BaseBindings: ";
-            for (wchar_t* c = command; *c; ++c) result.push_back(char(*c));
-            return result;
+            if (Read(bind, nameIndex) && _stricmp(NameFromIndex(nameIndex).c_str(), name) == 0) return bind;
         }
     }
-    return {};
+    return 0;
+}
+
+static std::wstring BindingCommandW(uintptr_t bind) {
+    uintptr_t text = ReadPtr(bind + 8);
+    int32_t length = 0;
+    wchar_t command[64]{};
+    if (!text || !Read(bind + 12, length) || length <= 0) return {};
+    SafeCopy(command, text, sizeof(wchar_t) * size_t(std::min(length, 63)));
+    return command;
+}
+
+bool SetBindingCommand(const char* name, const std::wstring& command, std::wstring* previous) {
+    uintptr_t bind = FindBinding(name);
+    uintptr_t text = bind ? ReadPtr(bind + 8) : 0;
+    int32_t capacity = 0;
+    if (!text || !Read(bind + 16, capacity) || int32_t(command.size()) + 1 > capacity) return false;
+    if (previous) *previous = BindingCommandW(bind);
+    // Into the string's own buffer, with its terminating 0; then the count. Nothing is allocated,
+    // so the engine's memory stays its own.
+    int32_t length = int32_t(command.size()) + 1;
+    return SafeWriteBytes(text, command.c_str(), sizeof(wchar_t) * size_t(length)) && Write(bind + 12, length);
 }
 
 bool CaptureState(SavedState& out) {

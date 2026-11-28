@@ -49,12 +49,19 @@ bool Busy();  // not idle: position load (F8) and the research controls are lock
 
 // Panel and hotkeys (any thread):
 void ToggleRecord();  // idle -> armed, armed -> idle, recording -> stop
-void ToggleReplay();  // idle -> armed with the selected recording, armed -> idle, replaying -> stop
+// idle -> armed with the selected recording, armed -> idle, replaying -> stop. A recording that
+// knows its save (save= line) and whose slot still holds it loads that save by itself.
+void ToggleReplay();
+// Arms a recording and loads the current mission's start save (slot 2 + mission).
+void RecordFromMissionStart();
+// The save a recording starts from, from its header: "DisMission1.sav", "none" (a map
+// transition) or "" (an older recording without the line). The file is from the Recordings() list.
+std::string StartSaveOf(const std::string& file);
 void Stop();
 // Rewind: stops the recording (or replay) and replays it from its save, fast-forwarding up to
 // RewindSeconds() of game time before where you were, and pauses there, ready to take over. It
-// makes the game quickload itself ([Replay] RewindSeconds, default 2). From idle it
-// rewinds the last recording from its end.
+// makes the game load that save itself (older recordings: the quicksave). [Replay] RewindSeconds,
+// default 2. From idle it rewinds the last recording from its end.
 void Rewind();
 float RewindSeconds();
 void SetRewindSeconds(float seconds);  // saved

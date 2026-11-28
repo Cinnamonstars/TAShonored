@@ -99,13 +99,17 @@ regen just 20 in total.
    | ![Practice tab](docs/panel-practice.png) | ![TAS tab](docs/panel-tas.png) | ![Settings tab](docs/panel-settings.png) |
 
 5. Input recording (game patch 1.2), in the panel's **TAS** tab:
-   - **Record:** click *Record from the next load*, then load a save (a quicksave works). Recording
-     starts when the level is loaded and ends with *Stop* or at the next loading screen. Files go
-     to `%LOCALAPPDATA%\TAShonored\replays\<mission>\<map>\`. The panel only lists the recordings
-     of the mission and map you're in.
-   - **Replay:** pick a recording, click *Replay from the next load*, then load the **same save**.
-     While it plays, your keyboard and mouse don't reach the game, but pause, frame advance and
-     slow motion work. The panel shows the frame and whether it's still in sync.
+   - **Record:** click *Record from the next load*, then load a save (a quicksave works). Or click
+     *Record from the start of <mission>*: it loads the mission's start save for you. That save is
+     the same for everyone who reached the mission the same way, which makes the recording good
+     for sharing. Recording starts when the level is loaded and ends with *Stop* or at the next
+     loading screen. Files go to `%LOCALAPPDATA%\TAShonored\replays\<mission>\<map>\`, with a copy
+     of the save the recording starts from (`DisMission1-<code>.sav`). The panel only lists the
+     recordings of the mission and map you're in.
+   - **Replay:** pick a recording and click *Replay*. It loads the save the recording starts from by
+     itself, as long as that save slot still holds the same save; otherwise it tells you to load it
+     yourself. While it plays, your keyboard and mouse don't reach the game, but pause, frame
+     advance and slow motion work. The panel shows the frame and whether it's still in sync.
    - **Take over:** during a replay, click *Take over* (or press its key) and your own input
      starts at the next frame. Typical use: pause at the frame you want, hold the keys you want
      to be holding, take over, then advance or unpause. Keys the replay was holding are released
@@ -113,11 +117,10 @@ regen just 20 in total.
      replayed frames followed by yours. With *Take over at the end* checked, a replay that reaches
      its last frame keeps recording your input.
    - **Rewind:** while recording or replaying (or afterwards, for your last recording), press
-     *Rewind*. It stops, makes the game quickload, replays the recording from its start as fast as
-     your PC can draw, and pauses 2 s of game time before where you were (changeable in Settings →
-     TAS). Then take over as above. The recording must have started from
-     your current quicksave; if not, the replay says so and is out of sync from the start. You
-     still dismiss the loading screen with a key, as usual.
+     *Rewind*. It stops, makes the game load the recording's save, replays the recording from its
+     start as fast as your PC can draw, and pauses 2 s of game time before where you were
+     (changeable in Settings → TAS). Then take over as above. You still dismiss the loading screen
+     with a key, as usual.
    - **Fast-forward to frame:** check it next to *Replay* and pick a frame. The replay
      fast-forwards there and pauses.
    - While paused during recording or replay, the panel doesn't react to clicks (no frames are

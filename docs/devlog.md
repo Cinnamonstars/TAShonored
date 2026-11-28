@@ -667,3 +667,47 @@ of a turn) from frame 827: probably the camera shake from section 9. The panel c
 "DESYNC (player 0.0 units off)", which hid what differed. Now the replay keeps comparing after the
 first difference, and the panel tells the player (position, velocity: red, how far off now and at
 most) from the camera alone (yellow, in rotation units and degrees).
+
+## 13. Recordings that know their save
+
+A recording only replays from the exact save it was made from. Until now that was the quicksave,
+which changes all the time, so recordings stopped working after the next F5. Mission-start saves
+(the main menu's Missions list) are more stable, and the same for everyone who got to the mission
+the same way.
+
+**Which save was loaded.** Section 12 showed that `m_SavegameSlot` holds the slot being loaded
+when a load starts. So while a recording or replay is armed, TAShonored reads that slot's file
+when the load starts. The game's own file reads never showed up in the CreateFile hook, so it
+finds the folder itself: Steam's install path from the registry, then
+`userdata\<account>\205100\remote`. Its own reads are marked (a `thread_local` flag) so the
+attempt logic doesn't mistake them for the game's. At frame 0 one more check: a save load creates
+a new player pawn, while a map transition keeps it (section 6). Only a real save load counts.
+
+The recording's header then says `save=3 DisMission1.sav 1A2B…`: the slot, the file and a hash
+of its contents (FNV-1a, 64 bits). A copy of the save goes next to the recording, named after its
+hash, so recordings from the same save share one copy.
+
+**Loading a slot from code.** Rewind already made the game quickload by sending a key event named
+`GBA_QuickLoad`, a binding whose command is `Dis_Load 13`. Another slot has no binding of its own.
+Instead TAShonored rewrites that binding's command string in memory, into the string's own buffer
+("Dis_Load 4" is no longer than "Dis_Load 13", so nothing needs allocating), sends the event, and
+puts the string back straight away. The command runs while the key event is handled, so the change
+lasts one moment and is never saved anywhere. Tested: the next load started from the right slot,
+and the owner's own quickload key worked as usual afterwards.
+
+**What uses it:**
+- *Record from the start of <mission>* arms a recording and loads slot 2 + mission.
+- *Replay* loads the recording's slot itself, if the file there still has the recorded hash.
+  If not, it only arms and says why: the save has changed, or the recording starts at a map
+  transition.
+- *Rewind* loads the recording's own save instead of always the quicksave.
+
+**Tested (2026-11-28):** a recording from Campbell's mission start, a quicksave elsewhere, then
+Replay: it loaded the mission start by itself and stayed in sync. Rewind from it worked the same
+way.
+
+**Does recording write to disk every frame?** (The owner asked.) No. `fprintf` fills the C
+runtime's buffer in memory. Once a second `fflush` hands it to Windows, which also only puts it in
+its file cache (RAM) and writes it to the drive later on its own threads. Keeping everything in
+memory until the end would gain nothing measurable, and a crash would lose the whole recording
+instead of the last second. Recordings are about 150 bytes per frame (2 MB for 13,000 frames).

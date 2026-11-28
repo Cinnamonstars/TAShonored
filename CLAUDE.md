@@ -142,9 +142,21 @@ live in `CLAUDE.local.md` (not committed).
     the physical keys and queues the Released/Pressed events (they're recorded after a take over).
     A real Pressed within 5 frames of a synthetic one is dropped.
   - TAShonored's own hotkeys never reach the game while armed or recording.
+  - **Start save** (devlog section 13): while armed, `OnLoadStart` reads m_SavegameSlot (the slot
+    being loaded) and that file (`savefiles::ReadSlot`, from Steam's userdata\<account>\205100\remote,
+    found via the registry; our own reads don't count as the game's). At frame 0 a new pawn means it
+    was a save load; the header gets `save=<slot> <file> <hash>` (FNV-1a 64) or `save=none` (a map
+    transition). A kept recording gets a copy `<file stem>-<hash>.sav` next to it (shared by
+    recordings of the same save). Replay and Rewind load the recording's slot themselves if it still
+    holds that hash (`SaveProblem`), otherwise they only arm. "Record from the start of <mission>"
+    arms and loads slot 2 + `CurrentMission()`.
+  - **Loading a slot** (`SendLoad`, game thread in `OnClientTick`): inject a Pressed + Released key
+    event *named* `GBA_QuickLoad`. For a slot other than 13 the binding's Command FString is
+    rewritten in place to "Dis_Load <slot>" just before and put back right after (the command runs
+    while the Pressed is handled; measured working).
   - **Rewind** (hotkey thread, `TickRewind`): stop, wait for idle, re-parse the file, arm it with a
-    pause frame [Replay] RewindSeconds of game time back (per-frame fps from the file), and inject
-    a key event *named* `GBA_QuickLoad`. Replays with a pause frame (also the panel's "Fast-forward
+    pause frame [Replay] RewindSeconds of game time back (per-frame fps from the file), and load
+    its save (older recordings without a save line: the quicksave). Replays with a pause frame (also the panel's "Fast-forward
     to frame") run `timectl::SetFastForward` until it, then `timectl::Pause`. Fast-forward also
     covers the quickload fade-out, until OnLoadStart or at most 10 s. Lines in .tasinputs can be
     any length (a frame after a pause had 11,593 chars of mouse-wheel events).

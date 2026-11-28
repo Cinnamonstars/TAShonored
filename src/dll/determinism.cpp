@@ -296,14 +296,11 @@ void WriteTraceLine(double deltaSeconds, uint32_t gameCalls, uint32_t otherCalls
     if (g_traceGameSeconds >= g_traceLength) StopTrace("time is up");
 }
 
-// Temporary (devlog section 12): what the mission and save-slot fields hold around loads, to
-// find out what they mean before recordings and ghosts are sorted into mission folders.
-void LogMission(const char* when) {
+// One line per load in the log: which map, mission and save slot (devlog section 12).
+void LogLoadStart() {
     game::MissionInfo m = game::ReadMission();
-    LOG("%s: map %s, mission %d, chapter %s, difficulty %d, save slot %d, pending mission-start slot %d, "
-        "presence chapter %d, GBA_QuickLoad = %s",
-        when, game::LevelName().c_str(), m.number, m.chapter.c_str(), int(m.difficulty), m.saveSlot,
-        m.pendingMissionStartSlot, m.presenceChapter, game::BindingCommand("GBA_QuickLoad").c_str());
+    LOG("Load start: map %s, mission %d (%s), save slot %d", game::LevelName().c_str(), game::CurrentMission(),
+        m.chapter.c_str(), m.saveSlot);
 }
 
 // --- Reseed (game thread) ---
@@ -377,13 +374,12 @@ void BeforeFrame() {
     bool loading = game::IsLoading();
     if (loading && g_trace) StopTrace("a loading screen started");
     if (loading && !g_wasLoading) {
-        LogMission("Load start");
+        LogLoadStart();
         replay::OnLoadStart();
     }
     if (loading && !g_wasLoading && !g_loadSeeded && g_reseedOnLoad) ReseedAtLoadStart();
     bool loadEnded = g_wasLoading && !loading;
     if (loadEnded) {
-        LogMission("Load end");
         g_lastLoadValid = g_loadSeeded;
         if (g_loadSeeded) {
             // Two loads of the same save should match here if loading itself is deterministic.

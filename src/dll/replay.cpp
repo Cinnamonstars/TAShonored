@@ -28,6 +28,7 @@
 #include "log.h"
 #include "overlay.h"
 #include "paths.h"
+#include "savefiles.h"
 #include "settings.h"
 #include "time_control.h"
 
@@ -212,6 +213,51 @@ std::string TimeName(const SYSTEMTIME& t, const std::string& suffix) {
 }
 
 // =====================================================================================
+// The save a recording starts from (game thread; devlog section 13)
+// =====================================================================================
+// When a load starts while a recording or replay is armed, the game's m_SavegameSlot is the slot
+// being loaded, and its file is read then (to hash it, and to keep a copy next to the recording).
+// At frame 0 a new player pawn tells it really was a save load: a map transition keeps the pawn,
+// and the slot is then just the last autosave.
+struct StartSave {
+    int slot = -1;
+    std::string file;  // "DisMission1.sav"
+    uint64_t hash = 0;
+    std::vector<uint8_t> bytes;
+};
+StartSave g_loadSave;           // read when the last load started
+uintptr_t g_pawnBeforeLoad = 0;
+bool g_startedFromSave = false;  // the running recording or replay started from g_loadSave
+
+void NoteLoadStart() {
+    g_loadSave = StartSave{};
+    g_pawnBeforeLoad = game::ReadPlayer().pawn;
+    int slot = game::ReadMission().saveSlot;
+    if (!savefiles::ReadSlot(slot, g_loadSave.bytes)) return;
+    g_loadSave.slot = slot;
+    g_loadSave.file = savefiles::SlotFile(slot);
+    g_loadSave.hash = savefiles::Hash(g_loadSave.bytes);
+}
+
+void DecideStartSave() {
+    g_startedFromSave = g_loadSave.slot >= 0 && game::ReadPlayer().pawn != g_pawnBeforeLoad;
+    if (g_startedFromSave) {
+        LOG("Started from a save load: slot %d (%s, %016llX)", g_loadSave.slot, g_loadSave.file.c_str(),
+            g_loadSave.hash);
+    } else {
+        LOG("Started at a map transition (no save was loaded)");
+    }
+}
+
+// The name of the save's copy next to the recordings: "DisMission1-0123456789ABCDEF.sav". The hash
+// in the name lets recordings from the same save share one copy.
+std::string SaveCopyName(const std::string& file, uint64_t hash) {
+    char suffix[24];
+    snprintf(suffix, sizeof(suffix), "-%016llX.sav", hash);
+    return file.substr(0, file.rfind('.')) + suffix;
+}
+
+// =====================================================================================
 // The recorder (game thread only)
 // =====================================================================================
 // It writes what the game received, frame by frame. A recording uses it for your own input; a
@@ -358,6 +404,11 @@ void WriteHeader(const SYSTEMTIME& t) {
                 p.view.rotation.yaw, p.view.rotation.pitch);
     }
     if (loadKnown) fprintf(g_file, "load=%u %08X\n", loadCalls, loadHash);
+    if (g_startedFromSave) {  // the save it starts from: slot, file and hash (a copy is kept next to it)
+        fprintf(g_file, "save=%d %s %016llX\n", g_loadSave.slot, g_loadSave.file.c_str(), g_loadSave.hash);
+    } else {
+        fprintf(g_file, "save=none\n");  // a map transition: there's no save to load
+    }
     fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d\n", determinism::EffectiveFps(),
             determinism::FollowCap() ? 1 : 0, determinism::Seed(), determinism::LockstepClock() ? 1 : 0);
     fprintf(g_file, "settings=%08X\n", InputSettingsHash());
@@ -370,7 +421,9 @@ void WriteHeader(const SYSTEMTIME& t) {
             "# \"cursor <frame> x y\" = the cursor position, from that frame on.\n"
             "# \"fps <frame> <fps>\" = the fixed step's fps, from that frame on.\n"
             "# \"check <frame> pos(3) vel(3) yaw pitch randhash\" = the state at the frame's start.\n"
-            "# \"branch=<file> <frame>\" = a take over: the frames before it were replayed from that file.\n");
+            "# \"branch=<file> <frame>\" = a take over: the frames before it were replayed from that file.\n"
+            "# \"save=<slot> <file> <hash>\" = the save it starts from; <file minus .sav>-<hash>.sav next to\n"
+            "#   this file is a copy of it. save=none: it starts at a map transition.\n");
 }
 
 // The final path of the open file: its final name, in the folder it's being written in.
@@ -398,6 +451,17 @@ uint32_t CloseOutput(bool keep, const char* why) {
             LOG("Could not rename the recording to %s (error %lu); it's still the .part file", g_finalName.c_str(),
                 GetLastError());
         }
+        // Keep a copy of the save it starts from, so it can still be replayed after that slot is
+        // overwritten, and shared. Recordings from the same save share the copy.
+        if (g_startedFromSave && !g_loadSave.bytes.empty()) {
+            std::wstring copy = finalPath.substr(0, finalPath.find_last_of(L'\\') + 1) +
+                                Widen(SaveCopyName(g_loadSave.file, g_loadSave.hash));
+            FILE* f = nullptr;
+            if (GetFileAttributesW(copy.c_str()) == INVALID_FILE_ATTRIBUTES && !_wfopen_s(&f, copy.c_str(), L"wb") && f) {
+                fwrite(g_loadSave.bytes.data(), 1, g_loadSave.bytes.size(), f);
+                fclose(f);
+            }
+        }
     }
     g_isShadow = false;
     g_frameRunning = false;
@@ -420,6 +484,7 @@ void FinishRecording(const char* why) {
 }
 
 void StartRecording() {
+    DecideStartSave();
     SYSTEMTIME t;
     GetLocalTime(&t);
     std::string name = TimeName(t, "");
@@ -471,6 +536,10 @@ struct Recording {
     std::wstring path;
     std::string file, map;  // file = the name part of path
     int32_t mission = -1;   // 0 = Dishonored ... 8; -1 = not in the file (older recordings) or unknown
+    int32_t saveSlot = -1;  // the save it starts from (save= line); -1 = none or not in the file
+    std::string saveFile;
+    uint64_t saveHash = 0;
+    bool fromTransition = false;  // save=none: it starts at a map transition
     bool hasStart = false;
     float start[3]{};
     bool hasLoad = false;
@@ -670,6 +739,18 @@ std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& 
             if (sscanf_s(line.c_str() + 4, "%u %f", &frame, &fps) == 2) rec->fpsChanges.emplace_back(frame, fps);
         } else if (line.rfind("map=", 0) == 0) {
             rec->map = line.substr(4);
+        } else if (line == "save=none") {
+            rec->fromTransition = true;
+        } else if (line.rfind("save=", 0) == 0) {
+            char saveFile[64] = {};
+            unsigned long long hash = 0;
+            if (sscanf_s(line.c_str() + 5, "%d %63s %llX", &rec->saveSlot, saveFile, unsigned(sizeof(saveFile)),
+                         &hash) == 3) {
+                rec->saveFile = saveFile;
+                rec->saveHash = hash;
+            } else {
+                rec->saveSlot = -1;
+            }
         } else if (line.rfind("mission=", 0) == 0) {
             rec->mission = int32_t(std::strtol(line.c_str() + 8, nullptr, 10));
         } else if (line.rfind("start=", 0) == 0) {
@@ -944,6 +1025,7 @@ void StartReplay() {
         return;
     }
     const Recording& rec = *g_playing;
+    DecideStartSave();
     g_frame = 0;
     g_replayStarted = false;
     g_takeOverRequested = false;
@@ -965,6 +1047,10 @@ void StartReplay() {
         warning = "recorded in " + rec.map + ", this is " + map;
     } else if (rec.mission >= 0 && mission >= 0 && rec.mission != mission) {
         warning = "recorded in another mission (" + std::string(game::MissionName(rec.mission) ? game::MissionName(rec.mission) : "?") + ")";
+    } else if (rec.saveHash && !g_startedFromSave) {
+        warning = "recorded from a save (" + rec.saveFile + "), this was a map transition";
+    } else if (rec.saveHash && g_loadSave.hash != rec.saveHash) {
+        warning = "a different save than the recording's (" + rec.saveFile + " changed since?)";
     } else if (rec.hasLoad && determinism::LastLoadRng(loadCalls, loadHash) &&
                (loadCalls != rec.loadCalls || loadHash != rec.loadHash)) {
         warning = "this load differs from the recording's (a different save?)";
@@ -1180,20 +1266,57 @@ bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
     return true;
 }
 
-// Asks the game thread to make the game quickload. The game's bindings go in two steps: your
-// key (from your profile) runs the command "GBA_QuickLoad", and that is itself the name of a
-// binding (BaseBindings in DishonoredInput.ini) whose command is "Dis_Load 13". The input code
-// looks a key event's name up in that same list, so an event *named* GBA_QuickLoad runs
-// "Dis_Load 13" directly, whichever key you use for it. False if the name doesn't exist.
-bool SendQuickload() {
+// Asks the game thread to make the game load save slot `slot` (13 = the quicksave). The game's
+// bindings go in two steps: your key (from your profile) runs the command "GBA_QuickLoad", and
+// that is itself the name of a binding whose command is "Dis_Load 13". The input code looks a key
+// event's name up in that same list, so an event *named* GBA_QuickLoad runs "Dis_Load 13"
+// directly, whichever key you use for it. For another slot, OnClientTick points that binding at
+// "Dis_Load <slot>" for the moment it sends the event. False if the name doesn't exist.
+std::atomic<int32_t> g_loadSlot{13};
+bool SendLoad(int32_t slot) {
     int32_t name = game::FindName("GBA_QuickLoad");
     if (name < 0) {
-        LOG("Rewind: the game has no GBA_QuickLoad binding name");
+        LOG("Load: the game has no GBA_QuickLoad binding name");
         return false;
     }
+    g_loadSlot = slot;
     g_quickloadKey = name;
-    LOG("Rewind: sending GBA_QuickLoad (quickload)");
+    LOG("Load: sending GBA_QuickLoad for slot %d (%s)", slot, savefiles::SlotFile(slot).c_str());
     return true;
+}
+
+// Why loading the recording's save slot now wouldn't give the recording's start; "" if it would
+// (or it can't tell: older recordings have no save line and start from the quicksave).
+std::string SaveProblem(const Recording& rec) {
+    if (rec.fromTransition) return "it starts at a map transition, not a save";
+    if (!rec.saveHash) return {};
+    std::vector<uint8_t> bytes;
+    if (!savefiles::ReadSlot(rec.saveSlot, bytes)) return rec.saveFile + " can't be read";
+    if (savefiles::Hash(bytes) != rec.saveHash) return rec.saveFile + " has changed since the recording";
+    return {};
+}
+
+// Records from the start of the current mission: arms a recording and loads the mission's
+// start save (slot 2 + mission). Hotkey thread.
+std::atomic<bool> g_missionStartRequested{false};
+void TickMissionStart() {
+    if (!g_missionStartRequested.exchange(false)) return;
+    int32_t mission = game::CurrentMission();
+    const char* name = game::MissionName(mission);
+    std::vector<uint8_t> bytes;
+    if (!name) {
+        overlay::Toast("Not in a mission: load one first");
+    } else if (g_mode != Mode::Idle) {
+        overlay::Toast("Stop the recording or replay first");
+    } else if (!savefiles::ReadSlot(2 + mission, bytes)) {
+        overlay::Toast((std::string("No mission start save for ") + name).c_str());
+    } else {
+        ToggleRecord();
+        if (g_mode == Mode::ArmedRecord && SendLoad(2 + mission)) {
+            if (timectl::IsPaused()) timectl::TogglePause();  // the game thread sends the load
+            overlay::Toast((std::string("Recording from the start of ") + name).c_str());
+        }
+    }
 }
 
 // The rewind's steps on the hotkey thread (see Rewind()).
@@ -1261,13 +1384,17 @@ void TickRewind() {
     uint32_t target = FramesBack(*rec, from, g_rewindSeconds);
     if (!ArmReplay(rec, int32_t(target))) return;
     LOG("Rewind: %s, from frame %u back %.2f s to frame %u", rec->file.c_str(), from, g_rewindSeconds.load(), target);
-    char toast[128];
-    if (SendQuickload()) {
+    char toast[160];
+    // The save it starts from (older recordings: the quicksave).
+    if (std::string problem = SaveProblem(*rec); !problem.empty()) {
+        LOG("Rewind: not loading: %s", problem.c_str());
+        snprintf(toast, sizeof(toast), "Rewind to frame %u armed, load its save yourself: %s", target, problem.c_str());
+    } else if (SendLoad(rec->saveSlot >= 0 ? rec->saveSlot : 13)) {
         timectl::SetFastForward(true);
         g_rewindLoadDeadline = timectl::RealSeconds() + 10.0;
         snprintf(toast, sizeof(toast), "Rewinding to frame %u", target);
     } else {
-        snprintf(toast, sizeof(toast), "Rewind to frame %u armed: load the save (quickload failed, see log)", target);
+        snprintf(toast, sizeof(toast), "Rewind to frame %u armed: load the save (loading failed, see log)", target);
     }
     overlay::Toast(toast);
 }
@@ -1295,6 +1422,38 @@ void ToggleRecord() {
 }
 
 void ToggleReplay() { g_replayRequested = true; }
+void RecordFromMissionStart() { g_missionStartRequested = true; }
+
+std::string StartSaveOf(const std::string& file) {
+    // The panel asks every frame: read each file's header once.
+    std::wstring path;
+    {
+        std::lock_guard listLock(g_listLock);
+        path = g_listDir + L"\\" + Widen(file);
+    }
+    static std::mutex lock;
+    static std::unordered_map<std::wstring, std::string> known;
+    std::lock_guard guard(lock);
+    if (auto found = known.find(path); found != known.end()) return found->second;
+    std::string result;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"r") || !f) return result;
+    char line[256];
+    for (int i = 0; i < 30 && fgets(line, sizeof(line), f); ++i) {  // the header is at the top
+        if (std::strncmp(line, "save=", 5) != 0) continue;
+        char saveFile[64] = {};
+        int slot = -1;
+        if (std::strncmp(line, "save=none", 9) == 0) {
+            result = "none";
+        } else if (sscanf_s(line + 5, "%d %63s", &slot, saveFile, unsigned(sizeof(saveFile))) == 2) {
+            result = saveFile;
+        }
+        break;
+    }
+    fclose(f);
+    known[path] = result;
+    return result;
+}
 
 void Stop() {
     if (g_mode != Mode::Idle) g_stopRequested = true;
@@ -1421,6 +1580,7 @@ void Tick() {
         g_takeOverAtEnd.compare_exchange_strong(unread, on);
     }
     TickRewind();
+    TickMissionStart();
     // A new map or mission: the list shows that folder's recordings.
     static std::wstring listedDir;
     if (std::wstring dir = CurrentDir(); dir != listedDir) {
@@ -1470,10 +1630,24 @@ void Tick() {
         return;
     }
     if (!ArmReplay(rec, g_pauseAtOn ? g_pauseAtFrame.load() : -1)) return;
+    // A recording that knows its save loads it by itself, if the slot still holds that save.
+    if (rec->saveSlot >= 0 || rec->fromTransition) {
+        std::string problem = SaveProblem(*rec);
+        if (problem.empty() && SendLoad(rec->saveSlot)) {
+            if (timectl::IsPaused()) timectl::TogglePause();  // the game thread sends the load
+            overlay::Toast(("Replay: loading " + rec->saveFile).c_str());
+            return;
+        }
+        LOG("Replay: not loading by itself: %s", problem.c_str());
+        overlay::Toast(("Replay armed, load its save yourself: " + problem).c_str());
+        return;
+    }
     overlay::Toast("Replay armed: load the save it was recorded from");
 }
 
 void OnLoadStart() {
+    // The save this load reads, for a recording or replay that starts when it ends.
+    if (g_mode == Mode::ArmedRecord || g_mode == Mode::ArmedReplay) NoteLoadStart();
     // A recording or replay covers one stretch of play: it ends where the next load begins.
     if (g_mode == Mode::Recording) {
         FlushFrame();
@@ -1530,10 +1704,26 @@ void OnClientTick() {
         }
         g_inputQueue.clear();
     }
-    // A rewind's quickload: a Pressed and a Released of GBA_QuickLoad (see SendQuickload).
+    // A load (rewind, replay, mission start): a Pressed and a Released of GBA_QuickLoad (see
+    // SendLoad). The binding runs its command while the Pressed is handled, so for another slot it
+    // points at "Dis_Load <slot>" just for that and is put back right after: the change lives only
+    // in memory, and only for this moment.
     if (int32_t key = g_quickloadKey.exchange(-1); key >= 0) {
-        input::Inject(Event{'K', 0, key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0});
-        input::Inject(Event{'K', 0, key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+        int32_t slot = g_loadSlot;
+        std::wstring previous;
+        bool rebound = slot != 13 &&
+                       game::SetBindingCommand("GBA_QuickLoad", L"Dis_Load " + std::to_wstring(slot), &previous);
+        if (slot == 13 || rebound) {
+            input::Inject(Event{'K', 0, key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0});
+            input::Inject(Event{'K', 0, key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+        } else {
+            LOG("Load: couldn't point GBA_QuickLoad at slot %d", slot);
+            overlay::Toast("Couldn't load the save (see log)");
+        }
+        if (rebound) {
+            game::SetBindingCommand("GBA_QuickLoad", previous, nullptr);
+            LOG("Load: sent \"Dis_Load %d\"; GBA_QuickLoad is back to \"%ls\"", slot, previous.c_str());
+        }
     }
     if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
     if (g_frame >= g_playing->events.size()) return;

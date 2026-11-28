@@ -78,6 +78,7 @@ constexpr ActionInfo kActions[] = {
     {L"ToggleFixedStep", L"", "Fixed time step on / off"},
     {L"ReseedTrace", L"", "Reseed random numbers now"},
     {L"RecordInputs", L"", "Record from the next load / stop"},
+    {L"RecordMissionStart", L"", "Record from the mission start"},
     {L"ReplayInputs", L"", "Replay from the next load / stop"},
     {L"StopInputs", L"", "Stop recording or replaying"},
     {L"TakeOver", L"", "Take over a replay"},
@@ -311,6 +312,7 @@ void Poll() {
             case Action::ToggleFixedStep: determinism::ToggleFixedStep(); break;
             case Action::ReseedTrace: determinism::ReseedAndTrace(); break;
             case Action::RecordInputs: replay::ToggleRecord(); break;
+            case Action::RecordMissionStart: replay::RecordFromMissionStart(); break;
             case Action::ReplayInputs: replay::ToggleReplay(); break;
             case Action::StopInputs: replay::Stop(); break;
             case Action::TakeOver: replay::TakeOver(); break;

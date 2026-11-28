@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "determinism.h"
+#include "game.h"
 #include "hotkeys.h"
 #include "panel.h"
 #include "replay.h"
@@ -88,6 +89,13 @@ void DrawInputs(bool interactive) {
             if (ImGui::Button(("Record from the next load" + KeyHint(Action::RecordInputs) + "##rec").c_str())) {
                 replay::ToggleRecord();
             }
+            // The mission's start save is the same for everyone who has it, unlike a quicksave.
+            if (const char* mission = game::MissionName(game::CurrentMission())) {
+                ImGui::SameLine();
+                std::string label = std::string("Record from the start of ") + mission +
+                                    KeyHint(Action::RecordMissionStart) + "##recstart";
+                if (ImGui::Button(label.c_str())) replay::RecordFromMissionStart();
+            }
             // The recording to replay, from this mission and map's folder, newest first. The folder
             // is read again whenever the list opens.
             std::vector<std::string> files = replay::Recordings(false);
@@ -108,8 +116,17 @@ void DrawInputs(bool interactive) {
                 ImGui::EndCombo();
             }
             ImGui::SameLine();
-            if (ImGui::Button(("Replay from the next load" + KeyHint(Action::ReplayInputs) + "##play").c_str())) {
-                replay::ToggleReplay();
+            if (ImGui::Button(("Replay" + KeyHint(Action::ReplayInputs) + "##play").c_str())) replay::ToggleReplay();
+            // Where the selected recording starts, and whether Replay loads that for you.
+            if (selected < int(files.size())) {
+                std::string start = replay::StartSaveOf(files[selected]);
+                if (start == "none") {
+                    ImGui::TextDisabled("Starts at a map transition: arm it, then go through that transition");
+                } else if (!start.empty()) {
+                    ImGui::TextDisabled("Starts from %s: Replay loads it for you", start.c_str());
+                } else {
+                    ImGui::TextDisabled("Older recording: Replay waits for you to load its save");
+                }
             }
             DrawPauseAt(selected < int(files.size()) ? files[selected] : std::string());
             DrawTakeOverAtEnd();

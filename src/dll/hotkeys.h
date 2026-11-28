@@ -29,6 +29,7 @@ enum class Action {
     ToggleFixedStep,  // research: the engine's fixed time step
     ReseedTrace,      // research: reseed the random numbers now (and trace, if traces are on)
     RecordInputs,     // arm a recording (starts at the next load) / cancel / stop
+    RecordMissionStart,  // arm a recording and load the current mission's start save
     ReplayInputs,     // arm a replay of the selected recording (starts at the next load) / cancel / stop
     StopInputs,       // stop recording
     TakeOver,         // during a replay: stop replaying and keep recording your own input from the next frame
