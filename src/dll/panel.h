@@ -42,6 +42,7 @@ void RecordManaHistory(const game::PlayerSnapshot& p, double gameSeconds);
 struct FrameStats {
     double gameFps = 0.0, realFps = 0.0;
     double overlayMs = 0.0;  // time the overlay takes per frame
+    double trailMs = 0.0, pickupsMs = 0.0, triggersMs = 0.0, panelMs = 0.0;  // parts of it
 };
 
 // `interactive`: the panel takes the mouse this frame, so its buttons can be clicked.

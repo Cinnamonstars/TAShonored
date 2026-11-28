@@ -52,6 +52,8 @@ double g_lastFrameReal = 0.0;
 double g_gameFrameMs = 0.0;
 double g_realFrameMs = 0.0;
 double g_overlayMs = 0.0;  // time our overlay takes per frame
+// The same split by part (Settings > Developer), to see what an optimization should go after.
+double g_trailMs = 0.0, g_pickupsMs = 0.0, g_triggersMs = 0.0, g_panelMs = 0.0;
 float g_imguiDeltaTime = 1.0f / 60.0f;
 
 // The mouse button that clicks the panel (settings.ini [Panel] ClickButton). ImGui sees it as
@@ -193,9 +195,17 @@ void DrawWorld(const game::PlayerSnapshot& p, const std::string& level) {
     }
     world::Camera cam = world::MakeCamera(p.view, ImGui::GetIO().DisplaySize);
     ImDrawList* draw = ImGui::GetBackgroundDrawList();  // behind our panel
+    // Each part is timed (real time, smoothed like the overlay total).
+    double t0 = timectl::RealSeconds();
     triggers::Draw(draw, cam, p.view.location);  // first: pickups and the trail go on top
+    double t1 = timectl::RealSeconds();
     pickups::Draw(draw, cam, p.view.location);
+    double t2 = timectl::RealSeconds();
     trail::Draw(draw, cam, p.view.location, level);
+    double t3 = timectl::RealSeconds();
+    g_triggersMs = Smooth(g_triggersMs, (t1 - t0) * 1000.0);
+    g_pickupsMs = Smooth(g_pickupsMs, (t2 - t1) * 1000.0);
+    g_trailMs = Smooth(g_trailMs, (t3 - t2) * 1000.0);
 
     if (p.blinkAiming) {
         // A ring on the ground below the destination, a line up to the destination,
@@ -342,7 +352,8 @@ void DrawPanel(const game::PlayerSnapshot& p, bool interactive) {
                 } else {
                     double gameFps = g_gameFrameMs > 0.0 ? 1000.0 / g_gameFrameMs : 0.0;
                     double realFps = g_realFrameMs > 0.0 ? 1000.0 / g_realFrameMs : 0.0;
-                    panel::DrawSettingsTab(interactive, {gameFps, realFps, g_overlayMs});
+                    panel::DrawSettingsTab(interactive, {gameFps, realFps, g_overlayMs, g_trailMs, g_pickupsMs,
+                                                         g_triggersMs, g_panelMs});
                 }
                 ImGui::EndTabItem();
             }
@@ -389,7 +400,11 @@ void RenderFrame(IDirect3DDevice9* device) {
     DrawWatermark();
     DrawTimeBanner();
     DrawToast();
-    if (g_panelVisible) DrawPanel(player, interactive);
+    if (g_panelVisible) {
+        double start = timectl::RealSeconds();
+        DrawPanel(player, interactive);
+        g_panelMs = Smooth(g_panelMs, (timectl::RealSeconds() - start) * 1000.0);
+    }
     ImGui::EndFrame();
     ImGui::Render();
 

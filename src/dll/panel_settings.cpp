@@ -153,6 +153,8 @@ void DrawTasOptions() {
 void DrawDeveloper(const FrameStats& stats) {
     ImGui::Text("%.0f fps game / %.0f fps real   overlay %.2f ms per frame", stats.gameFps, stats.realFps,
                 stats.overlayMs);
+    ImGui::Text("  trail %.2f   pickups %.2f   triggers %.2f   panel %.2f ms", stats.trailMs, stats.pickupsMs,
+                stats.triggersMs, stats.panelMs);
     if (!determinism::Available()) return;
     ImGui::Text("Engine frame %.3f ms (game time)", determinism::LastDeltaMs());
     determinism::RngInfo rng = determinism::Rng();

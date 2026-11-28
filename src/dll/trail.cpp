@@ -53,10 +53,26 @@ struct Run {
     float startTime;
 };
 
+// Up to 256 consecutive points of one run, with the box around them. Drawing skips a whole chunk
+// when its box is out of range, instead of checking every point (a 30-minute attempt has 108,000).
+struct Chunk {
+    uint16_t map;
+    bool startsRun;     // its first point has no line from a previous one
+    size_t begin, end;  // point indices [begin, end)
+    game::Vec3 low, high;
+};
+constexpr size_t kChunkPoints = 256;
+
+void Grow(Chunk& c, const game::Vec3& p) {
+    c.low = {std::min(c.low.x, p.x), std::min(c.low.y, p.y), std::min(c.low.z, p.z)};
+    c.high = {std::max(c.high.x, p.x), std::max(c.high.y, p.y), std::max(c.high.z, p.z)};
+}
+
 struct Track {
     std::vector<std::string> maps;
     std::vector<Point> points;
     std::vector<Run> runs;
+    std::vector<Chunk> chunks;
     std::vector<Blink> blinks;
     std::string label;        // ghost files: the file name
     std::wstring file;        // the file it was loaded from or saved to ("" if none)
@@ -77,14 +93,24 @@ struct Track {
         return uint16_t(maps.size() - 1);
     }
     void Add(const Point& p) {
-        if (runs.empty() || runs.back().map != p.map) runs.push_back({p.map, points.size(), points.size(), p.time});
+        bool newRun = runs.empty() || runs.back().map != p.map;
+        if (newRun) runs.push_back({p.map, points.size(), points.size(), p.time});
+        if (newRun || chunks.empty() || chunks.back().end - chunks.back().begin >= kChunkPoints) {
+            Chunk c{p.map, newRun, points.size(), points.size(), p.position, p.position};
+            // The line from the run's previous point ends in this chunk, so its box covers that point.
+            if (!newRun) Grow(c, points.back().position);
+            chunks.push_back(c);
+        }
         points.push_back(p);
         runs.back().end = points.size();
+        chunks.back().end = points.size();
+        Grow(chunks.back(), p.position);
     }
     void RebuildRuns() {
         std::vector<Point> all;
         all.swap(points);
         runs.clear();
+        chunks.clear();
         for (const Point& p : all) Add(p);
     }
     // Run time when this track entered `map` for the n-th time (n = 1, 2, ...); < 0 if never.
@@ -641,17 +667,63 @@ template <class ColorFn>
 void DrawTrack(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer, const Track& track,
                const std::string& map, ColorFn color, float thickness) {
     const float maxDistance2 = kDrawDistance * kDrawDistance;
-    for (const Run& run : track.runs) {
-        if (track.maps[run.map] != map) continue;
-        for (size_t i = run.begin + 1; i < run.end; ++i) {
+    constexpr float kMinScreenStep = 3.0f;  // pixels
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    auto mapIt = std::find(track.maps.begin(), track.maps.end(), map);
+    if (mapIt == track.maps.end()) return;
+    uint16_t mapIndex = uint16_t(mapIt - track.maps.begin());
+    for (const Chunk& chunk : track.chunks) {
+        if (chunk.map != mapIndex) continue;
+        // How far the viewer is from the chunk's box (0 inside it).
+        float dx = std::max({chunk.low.x - viewer.x, 0.0f, viewer.x - chunk.high.x});
+        float dy = std::max({chunk.low.y - viewer.y, 0.0f, viewer.y - chunk.high.y});
+        float dz = std::max({chunk.low.z - viewer.z, 0.0f, viewer.z - chunk.high.z});
+        if (dx * dx + dy * dy + dz * dz > maxDistance2) continue;
+        // The whole box behind the camera? Its farthest point along the view direction is the
+        // center's distance plus the half sizes weighted by how much each axis points forward.
+        game::Vec3 center{(chunk.low.x + chunk.high.x) * 0.5f, (chunk.low.y + chunk.high.y) * 0.5f,
+                          (chunk.low.z + chunk.high.z) * 0.5f};
+        float ahead = (center.x - cam.location.x) * cam.forward.x + (center.y - cam.location.y) * cam.forward.y +
+                      (center.z - cam.location.z) * cam.forward.z +
+                      (chunk.high.x - chunk.low.x) * 0.5f * std::fabs(cam.forward.x) +
+                      (chunk.high.y - chunk.low.y) * 0.5f * std::fabs(cam.forward.y) +
+                      (chunk.high.z - chunk.low.z) * 0.5f * std::fabs(cam.forward.z);
+        if (ahead < 1.0f) continue;
+        // Points 1/60 s apart are often only a pixel or two apart on screen, and each line costs
+        // ImGui the same however short it is. So a line goes from the last point drawn (the
+        // anchor) to the first point at least kMinScreenStep pixels away from it; the points in
+        // between are passed over. Lines entirely off one side of the screen are skipped.
+        const Point* anchor = nullptr;
+        ImVec2 anchorScreen;
+        bool anchorInFront = false;
+        for (size_t i = chunk.begin + (chunk.startsRun ? 1 : 0); i < chunk.end; ++i) {
             const Point& a = track.points[i - 1];
             const Point& b = track.points[i];
-            if (b.startsSegment) continue;
-            if (DistanceSquared(a.position, viewer) > maxDistance2 &&
-                DistanceSquared(b.position, viewer) > maxDistance2) {
+            if (b.startsSegment || (DistanceSquared(a.position, viewer) > maxDistance2 &&
+                                    DistanceSquared(b.position, viewer) > maxDistance2)) {
+                anchor = nullptr;  // no line here: start over at the next point
                 continue;
             }
-            world::Line(draw, cam, a.position, b.position, color(b), thickness);
+            if (!anchor) {
+                anchor = &a;
+                anchorInFront = world::Project(cam, a.position, anchorScreen);
+            }
+            ImVec2 screen;
+            bool inFront = world::Project(cam, b.position, screen);
+            if (anchorInFront && inFront) {
+                float sx = screen.x - anchorScreen.x, sy = screen.y - anchorScreen.y;
+                if (sx * sx + sy * sy < kMinScreenStep * kMinScreenStep && i + 1 < chunk.end) continue;
+                bool offScreen = (screen.x < 0 && anchorScreen.x < 0) || (screen.y < 0 && anchorScreen.y < 0) ||
+                                 (screen.x > display.x && anchorScreen.x > display.x) ||
+                                 (screen.y > display.y && anchorScreen.y > display.y);
+                if (!offScreen) draw->AddLine(anchorScreen, screen, color(b), thickness);
+            } else if (anchorInFront || inFront) {
+                // One end is behind the camera: world::Line cuts the line at the camera's near plane.
+                world::Line(draw, cam, anchor->position, b.position, color(b), thickness);
+            }  // both ends behind the camera: nothing to see
+            anchor = &b;
+            anchorScreen = screen;
+            anchorInFront = inFront;
         }
     }
 }

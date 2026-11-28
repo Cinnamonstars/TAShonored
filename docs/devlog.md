@@ -766,3 +766,29 @@ It's most likely compiled out of the shipped game, so the tool draws everything 
 Still to do: marking the triggers that lead to a map change. That means following each trigger's
 Kismet events (`GeneratedEvents`, `OutputLinks`) to a `SeqAct_PrepareMapChange` or
 `SeqAct_CommitMapChange`.
+
+## 15. Making the trail cheaper to draw (measured)
+
+The overlay's cost per frame is shown in Settings → Developer, now split into the trail, pickups,
+triggers and the panel, so an optimization can go after what's actually slow. Measured in the
+Hound Pits intermission, after a few minutes of running loops around one small area. That's the
+worst case: thousands of trail points, all within the 80 m draw distance.
+
+1. **Before:** looking at the trail cost 0.75–1 ms more than looking away, at 150 s.
+2. **Chunks:** points are kept in chunks of 256 with a bounding box, so a chunk out of range is
+   skipped without reading its points. That helps long attempts across a big map, but not this
+   case, where everything is in range.
+3. **Fewer, longer lines:** points 1/60 s apart are often 1–3 pixels apart on screen, and each
+   ImGui line costs the same however short it is. A line now runs from the last point drawn to the
+   first point at least 3 px away from it on screen. Lines entirely off one side of the screen are
+   skipped. Total 0.9 ms, but now *cheaper* when looking at the trail than away from it, which
+   pointed at the next cost.
+4. **Behind the camera:** every segment behind you still went through the line-clipping routine,
+   which projected both ends again only to draw nothing. Now a segment with both ends behind the
+   camera, or a whole chunk whose box is behind it, is skipped. A box is behind the camera if even
+   its farthest point along the view direction is: the center's distance plus each half size
+   times how much that axis points forward.
+
+**Result at 180 s, looking at the trail:** overlay 0.63 ms, of which trail 0.51, pickups 0.01,
+panel 0.03. The game stayed at its 250 fps cap. What's left is drawing the lines that really are
+on screen.
