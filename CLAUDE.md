@@ -152,7 +152,25 @@ live in `CLAUDE.local.md` (not committed).
   step per frame (valve: real time after 0.25 s in one frame), because Arkane's job queue
   (0x937270) runs jobs on a 0.9 ms real-time budget. Measured: hands-off runs identical for 900
   frames (L_TowerRtrn_Yard_P), 2 of 3 for 3438 frames (L_Bridge_Part1a_P); the remaining split
-  is an NPC face job a frame early. Per-frame traces (with 3-level rand caller stacks) go to
+  is an NPC face job a frame early. Measured in every trace pair: the first drift is always one of
+  13 rand call sites in 0x9532A0, 0x94ED90 (via appFrand 0x401090, found one stack level up),
+  0x93CA80 and 0x93CC70; more rarely others (0x961333, 0xB79064). So while reseed-on-load is on,
+  `SetRandMode` 2 gives every call site its own sequence (same LCG as msvcr90, keyed by
+  return address, plus the caller for 8 helpers such as appFrand 0x40109A; reset at each reseed);
+  the face sites stay out of the rand hash (devlog section 20). Mode 3 (default) adds: appSRand
+  (0x4010F0, hooked; one GSRandSeed shared by all threads) per call site on the game thread, and
+  GSystemSettings.bAllowOneFrameThreadLag (0x13B0ED0+0x70 = 0x13B0F40, read only by the
+  end-of-frame sync at 0x9E026F) forced to 0 while the fixed step is on, so rendering never trails
+  the game. Measured: same-speed runs match exactly; fast-forward vs normal speed moved a call at
+  0xB79064 by a frame. Files: `rand=persite srand=persite threadlag=0` (3), `rand=persite` (2),
+  `facerand=1` (1 = faces apart only), none (0 = the game's one sequence); a replay uses its
+  file's mode. Measured with mode 3: appSRand's state matches across runs, normal speed vs
+  fast-forward matched to frame 14623, and recording vs replay differ only by calls shifting in
+  time (0xC921E0, 0xC95266, 0xC9D283 by 12-125 frames). 0xC921E0 is NOT UnrealScript's FRand:
+  it's in 0xC92040, a 5-argument C++ function called from 0xC954E0. Real-time UI: replays drop
+  fast-forward while `game::IsMissionStatsOpen()` (the Flash stats screen animates in real time;
+  a fast-forwarded click came too early). Per-frame traces (with 3-level rand caller stacks;
+  appSRand callers marked S) go to
   `traces\` after each reseed, only with [Research] WriteTraces=1 (off by default; replays only
   need the rand hash, which is kept either way). Remove or compile out the trace code before a
   public release. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock, FixedStepFollowsCap
@@ -164,12 +182,30 @@ live in `CLAUDE.local.md` (not committed).
   makes only outermost calls count. `PhysicallyDown` reads through the trampoline. [Replay]
   InputLog=1 = probe logging.
 - `src/dll/replay.cpp`: Idle / ArmedRecord / Recording / ArmedReplay / Replaying. Frame 0 = the
-  first frame after a loading screen (determinism's load-end edge). A recording or replay ends at
-  the next loading screen.
+  first frame after a loading screen (determinism's load-end edge).
+  - **Loading screens** (devlog section 19): a recording goes on through them, unless
+    `[Replay] ThroughLoads` is 0 (the TAS tab checkbox). Then it ends at the next one.
+    - `WriterLoadStart` / `WriterLoadEnd` are shared with the replay's `.part`. The loading
+      screen's frames aren't written; `g_frame` continues, and a line
+      `load <frame> map= mission= rng=<calls> <hash> slot= key=` marks the first frame after a
+      load. It comes before that frame's fps/check lines.
+    - A replay follows the file's `LoadMark`s:
+      - an expected load (`ReplayLoadStart`, mark at the next frame): every 10 frames it injects
+        the mark's key (Pressed+Released) to get past "press any key". After 20 s your keys go
+        through too. Measured: that key is often still held after the load (its Pressed came
+        during the load, its Released after). If the key's first event after the load is a
+        Released or Repeat (`LoadMark::keyHeld`), the last press stays down;
+      - a load up to 30 frames before the file's next one (background map loading takes as long
+        as the disk): accepted, the skipped frames' key Pressed/Released go in during the load
+        (`g_skippedKeyEvents`), and `g_frame` jumps to the mark;
+      - a load where the file has none: the replay ends;
+      - the file loads but the game doesn't within 30 frames: the replay ends.
+    - Recordings: your own key gets past the loading screen and is noted as `key=`.
+    - Take over requests wait for the first frame after a load.
   - Arming forces fixed step, lockstep and reseed-on-load. F8 and the research controls are locked.
   - `*.tasinputs` is text (header: map=, mission=, difficulty=, start=, load=, fps=, settings=): per-frame event lines, `keys`/`cursor`/`fps` change lines, and
-    a `check` line per frame (pos, vel, yaw, pitch, rand hash; compared exactly). Unknown lines are
-    skipped.
+    a `check` line per frame (pos, vel, yaw, pitch, rand hash; compared exactly), plus `load`
+    lines. Unknown lines are skipped.
   - A replay parses on the hotkey thread into a `shared_ptr<const Recording>`, drops all real
     events, and runs each frame at the recorded fps.
   - Every replay also records itself to a `.part` file (deleted without a take over).
@@ -211,6 +247,12 @@ live in `CLAUDE.local.md` (not committed).
     a take over).
   - Unedited files are written back byte-identical (CRLF kept). Edited files drop checks from
     `firstEdited` on and get `edit=<source> <frame>`.
+  - A `load` line stays with its frame:
+    - Insert at that frame puts the new frames before the load;
+    - DeleteFrames refuses a range containing one (it returns false);
+    - the Sync column shows "load", with the map in its tooltip;
+    - the key state starts afresh there, like at frame 0 (`HeldBefore`): a key's first event up
+      to the next load says whether it was already down (Released/Repeat = yes), else the reads.
   - `src/dll/keynames.cpp`: the UE3 key name ↔ VK table, shared with replay.cpp.
   - `src/dll/panel_editor.cpp`: the ImGui window, opened by the TAS tab's Edit button. Mouse
     only:

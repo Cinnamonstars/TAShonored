@@ -42,7 +42,10 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
    - `.tasinputs` is text: per-frame event lines, plus keys/cursor/fps/check lines.
    - The panel only gets the mouse. An editor needs the keyboard fed to ImGui in interact mode, and
      kept from the game (`input_hook.cpp`).
-4. **Recordings that continue through map transitions.**
+4. **Recordings that continue through map transitions.** Done 2026-11-28 (devlog section 19):
+   tested from Campbell's start to the pub. Replays of it drifted, and the drift was traced to
+   one game system's random numbers coming a frame early or late. With a sequence per call site,
+   a whole Campbell run replayed in sync (section 20).
    - A recording ends at `replay::OnLoadStart`, so a mission-start recording covers only the
      mission's first map.
    - Needed for mission-length or full-game TAS:
@@ -98,11 +101,15 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   it to the game viewport client (keys, axes and characters), plus the game's direct keyboard and
   cursor reads. It runs with the fixed time step, the reseeded load and the lockstep clock
   (devlog sections 8 and 9). Real play with blinks, clips and fps binds replays to the last bit.
-  One map per recording (it ends at the next loading screen). The menus and gamepads are untested.
+  Recordings go on through loading screens (section 19). The menus and gamepads are untested.
 - **Determinism, open:** the NPC face-animation job (the job queue at 0x937270) still lands a frame
-  early in some runs and shifts every random number after it. In one replay that reached the
-  player: after a landing at the 2.46 fps bind, a random-number call (from 0xC921E0, probably a
-  camera shake) came a frame apart, and the camera pitch was off by 1 two frames later.
+  early in some runs. It used to shift every random number after it, and that reached the player
+  through the landing camera shake (from 0xC921E0): in section 9's replay, and in every Campbell
+  replay (frame 13796). Devlog section 20: the face calls got their own sequence, then every
+  call site got its own, and a Campbell replay went start to pub in sync (2026-11-29). Mode 3
+  (appSRand per site, rendering in step) fixed most of the fast-forward vs normal difference.
+  Left: calls that come later in one run than another (sound and other real-time things are the
+  suspects), and loading screens that come a few frames off (background loading).
 - **Rewind:** the game has too much state for emulator-style rewind. Realistic versions: rewind
   just the player (position save/load already does this), or rewind by loading a save and
   replaying inputs to an earlier frame, which is how PC TAS tools work. Replay plus take over

@@ -855,8 +855,7 @@ was unknown before:
   attached to, so the lookup stopped there. Now an attached spawner doesn't count, and the
   speaker is found the other way round: each NPC lists the voice data of its own conversations
   (`m_SpawnerInfo.m_DialogOneShots`), so the speaker is the NPC whose list has this
-  conversation's. The log says which way it was found. (Not checked in-game yet: the ring next
-  to Samuel was good enough for now.)
+  conversation's. The log says which way it was found. Checked in-game: the ring is on Samuel.
   The ring goes at the NPC's feet (an actor's Location is the middle of its collision cylinder,
   so half the cylinder's height lower). Its position is read every frame, since NPCs walk around.
   It's labeled with the speaker's nickname ("Samuel (talk) -> ...").
@@ -940,3 +939,274 @@ does to the file.
 - The real use: a jump that was pressed too late. The jump key was held a few frames longer in
   the editor, and the edit replayed to the end of the cutscene that follows. Then a take over
   carried on from the new spot.
+
+## 19. Recordings across loading screens
+
+Until now a recording or replay ended at the next loading screen, so "Record from the start of
+<mission>" only covered the mission's first map. Now a recording goes on through loading screens:
+doors into the next map, the mission end into the pub, deaths, quickloads. That's needed for a
+mission-length or full-game TAS. The TAS tab's "Keep recording through loading screens"
+(`[Replay] ThroughLoads`, on by default) turns it off, for practicing one stretch.
+
+**The loading screen's frames aren't recorded.** While the loading screen is up the game still
+runs frames, but how many depends on the disk and on what else the PC is doing. A replay would
+never get the same number. Recording frame 0 already starts after a load, for the same reason
+(section 9). So the frame numbers just go on after a load, and a line marks where:
+```
+load 2333 map=L_Ovrsr_P mission=1 rng=342 6BC0AEEE slot=11 key=SpaceBar
+```
+Frame 2333 is the first frame after that loading screen. The game is reseeded at the load's start
+and end (section 8), so each map starts from known random numbers, like frame 0 does. `rng` is
+how many random numbers the load drew, as a check. `slot` is the save the load read (13 =
+quickload). `key` is the key that got past "press any key".
+
+**Getting past "press any key" in a replay.** The loading screen waits for a key
+(`bAlwaysAutoStart=false`, section 9), and a replay keeps your keys from the game. So when the
+replay reaches a loading screen its recording has, it presses the recording's key itself: a
+Pressed and a Released every 10 frames, until the loading screen is gone. It doesn't press on the
+first frame, because the old map may still be on screen then. If 20 s go by, your own keys go
+through too, so a replay can never get stuck there. While recording you press the key yourself,
+as before; the first key you press on the loading screen is written as `key=`.
+
+**When the replay and the game disagree:**
+- The game starts loading where the recording has no loading screen: the replay is out of sync,
+  and ends. That's also what an old one-map recording does at its end.
+- The recording loads before the next frame, but the game doesn't: the replay waits up to 30
+  frames, handing over nothing, in case the load starts a frame late. Then it ends.
+- After the load the map differs from the recording's: a warning, and the checkpoints show
+  whether it matters.
+
+The replay's own recording (the `.part` file a take over keeps, section 9) writes the same
+`load` lines, so a branch taken over after a map change replays across it too. A take over asked
+for during a loading screen happens on the first frame after it. Rewind and "Fast-forward to
+frame" fast-forward straight through the loading screens.
+
+**Caveats.** A replay does everything the recording did, saves included. A recording that pressed
+quicksave writes the quicksave again when it's replayed. A recording that quickloads only
+replays the same way while that quicksave is unchanged.
+
+**Input editor:**
+- A `load` line belongs to its frame. Inserting frames there puts them before the load.
+- Deleting frames refuses a range with a loading screen in it, because the frames on either side
+  are different maps.
+- The Sync column says "load", with the map in its tooltip.
+- `TasInputsCheck` passes on a copy of a recording with `load` lines placed exactly where its tests
+  insert and delete frames.
+
+**Tested in-game (2026-11-28): Campbell from the start to the pub.** One recording, 31,508
+frames, through three loading screens: the streets into the Overseer office, the office into
+its back exit, and the mission end into the pub. The log shows each one ("Recording goes on
+through the loading screen…", "past the loading screen in L_Ovrsr_P, on at frame 15855 (key
+Enter)"). Replays pressed Enter themselves, got past the loading screen in 0.2 s and carried on
+at the right frame number. A fast-forward to frame 17765 went through the first loading screen and
+paused in the Overseer office, and a rewind from there started. How far the replays got varied
+from run to run, and that was the random number drift, not the loading screens (section 20).
+
+The real recording found two things the made-up test file couldn't:
+- **The key that gets past a loading screen is often still held after it.** Its Pressed comes
+  during the load, so it isn't recorded, and its Released comes a few frames after the load. The
+  file then has a Released with no Pressed before it, and the input editor thought Enter had been
+  held since frame 0: 15,872 frames where the editor and the key reads disagreed, and edits that
+  couldn't be undone exactly. Now the frame after a loading screen starts its own key state, like
+  frame 0: each key's first event after the load says whether it was already down (a Released or
+  a mouse button's Repeat means yes), and with no events the key reads say. Down to 2 frames, both
+  at the take over, which were there before.
+- **The replay let go of that key too early.** It sent a Pressed and a Released, while the
+  recording held the key past the load (the left mouse button at the second loading screen, which
+  the game also sees as a held attack button). Now, when the recording's first event of that key
+  after the load is a Released or a Repeat, the replay's last press stays down, and the
+  recording's own Released lets go of it.
+
+Still to check: "Keep recording through loading screens" off.
+
+## 20. The random number drift, traced to the faces
+
+**What you saw.** The Campbell recording from section 19 replayed to different places each time.
+The log says why. Every replay went out of sync at the same frame, 13796, by 0.13 to 0.6 units,
+and each time the camera had been 1 or 2 units of pitch off a few frames earlier (13733-13740).
+The checkpoints around it show:
+- frame 13718: a landing from a long fall (vertical speed -2631 to 0);
+- frames 13725-13732: the camera tips down by itself, a landing camera shake;
+- frame 13796: a blink.
+
+The shake draws random numbers, and in each replay it got slightly different ones. A camera 1/65536
+of a turn off aims the blink a little elsewhere. After that the replay is in a different place,
+and 2,000 frames later the difference is thousands of units. It's the same chain as the one replay
+that went out of sync in section 9.
+
+**Why the random numbers differed.** A random number generator like `rand()` is a sequence: each
+call takes the next number. The sequence itself is always the same after a reseed (section 8),
+but *who* gets which number depends on the order of the calls. If one caller comes a frame early,
+every caller after it gets a different number than in the recording. In the Campbell replays the
+numbers already differed on frame 1.
+
+The traces from section 9's sessions (`%LOCALAPPDATA%\TAShonored\traces`) list every `rand()`
+call per frame with its caller, so two runs of the same input can be compared frame by frame. A
+small script did that for every pair. In every pair, the *first* difference is one of 13 call
+sites, and it always comes in pairs of frames: 2, 3 or 10 calls on frame N in one run and on
+frame N+1 (or N+5) in the other. Everything else matches until then. Those 13 sites are in four
+functions:
+- 0x93CA80 and 0x93CC70: the batch of 10, the NPC face animation from section 8 (eye blinks and
+  eye movement);
+- 0x9532A0 (2 calls) and 0x94ED90 (3 calls): next to it in Arkane's character component code,
+  wobbling the same way. What they animate isn't known; they're counted with the faces below.
+
+All of them run from the job queue that still wobbles by a frame (section 8).
+
+**The fix: the faces get their own random numbers.** The wobble itself isn't fixed. Instead, while
+loads are reseeded (always during recordings and replays), the `rand()` hook looks at where each
+call comes from. When it's one of the face sites, the hook answers with a second generator of its
+own, and doesn't touch the game's sequence:
+- It's the same formula as msvcr90's `rand()`: state = state × 214013 + 2531011, the number is
+  bits 16-30. It's reseeded with the game's.
+- So a face that blinks a frame early now only changes the face's own numbers. Everyone else (the
+  camera, the AI, the physics) gets the same numbers as in the recording.
+- Ten of the sites call `rand()` directly, so the call's return address is enough. The other three
+  go through a small helper, `appFrand()` at 0x401090 (a random float), which has a normal stack
+  frame, so one more step up the stack finds who called it.
+- The rand hash in the checkpoints leaves the faces' calls out, so "random numbers differ from frame
+  N" now means a drift somewhere else.
+
+Recordings write `facerand=1` on their `fps=` line. Older recordings don't have it, and a replay of
+one keeps the faces mixed in as they were recorded, so they replay exactly as before.
+
+**Also found by the check tool on the new recording:** Caps Lock was on. With it on, Shift+A types
+"a" and A alone types "A", and the input editor wrote the opposite when it re-made a press. It now
+reads Caps Lock's toggle bit (key 0x14) from the key reads.
+
+**Retest (2026-11-28), with traces: better, not there.** A new Campbell recording, then replays
+of it and of two branches of it, with traces of the first 60 s (frames 0-15000) of each run.
+- The face fix works: the faces' calls still wobble, but they no longer move anyone else's numbers.
+  Two replays of the same file matched exactly, every random number, up to frame 11736. Before,
+  runs differed from frame 1.
+- Every replay still went out of sync at frame 14041 (0.07 to 0.16 units), with the camera 1 unit
+  of pitch off a few frames before. The drift stayed small in the first map. In the second map it
+  showed where an NPC hit you (your impression: without that hit it would probably have finished).
+  NPC attacks use random numbers too.
+- The traces show where the remaining drift starts, and it's the same kind of thing:
+  - one call from 0x961333 (through a helper at 0x4018D0) came a frame late, or not at all, at
+    frame 10925 or 11736. It's in the same part of the code as the faces;
+  - one call from 0xB79064 (through appFrand) moves with the faces' batch of 10, so it wobbles
+    with them, at frame 432;
+  - after either one, every later number goes to a different caller. The calls per site between
+    frames 11700 and 13977 show it: the calls from 0xC921E0 were 19 in one run, 10 and 12 in the
+    others.
+
+So a list of wobbly sites would always be one site short. **The general fix: every call site gets
+its own sequence.** Think of it as each part of the game having its own deck of cards instead of
+everyone drawing from one shared deck. If one part draws a frame late, only its own draws move;
+the camera, the AI and the physics each still get their own n-th number, whenever their n-th
+draw comes.
+- A call site is where `rand()` returns to. Eight small helpers (appFrand and others, all with an
+  ebp frame, checked in the exe) are shared by many callers, so for those the helper's caller is
+  part of the site too.
+- Each site's sequence uses the same formula. It starts from the seed mixed with the site's
+  address, so sites don't all draw the same numbers.
+- They're all reset at every reseed (load start and end), like the game's own.
+- The faces' calls stay out of the rand hash, because their timing keeps wobbling.
+- Recordings write `rand=persite` on the `fps=` line. Recordings with `facerand=1` (the face fix
+  alone, a few hours old) and older ones without either replay the way they were recorded.
+
+**Third test (2026-11-29): the first complete mission replay.** A new Campbell recording, a few
+branches, and replays with traces. The last replay went from the boat to the pub, 33,190 frames
+through three loading screens, with the player exactly in sync on every frame. The camera was 1
+unit off for a while in the last map, and it came back. You took no damage from NPCs in that
+one. The failed replays explained the rest:
+- Two replays of the same file that were both fast-forwarded drew exactly the same random numbers
+  for all 15,000 traced frames. Same-speed runs match now.
+- A fast-forwarded run and a normal-speed run differ at one call site, 0xB79064 (through
+  appFrand): one call a frame later when fast-forwarded. Two more follow it, at 0xB6F53D and
+  0xC37E7D. Every failed replay had compared a fast-forwarded stretch against a normal-speed one:
+  a branch taken over after a rewind is fast-forwarded up to the take over and normal after it,
+  and replaying it at the other speed drifts. The successful replay had that mismatch only for a
+  stretch in the first map, and survived it.
+- Something that depends on *how fast frames come* points at another thread. The likely one is
+  the rendering thread. Dishonored's `DishonoredEngine.ini` has `[SystemSettings]
+  OneFrameThreadLag=True`. At the end of each frame the engine then waits only for the frame
+  before to be drawn, so the rendering thread can still be drawing frame N while the game runs
+  frame N+1. At normal speed (4 ms per frame) it's usually done in time; fast-forwarded it often
+  isn't. Game code that asks "was this drawn lately" can then get a different answer a frame
+  apart.
+- The engine's second random number generator, appSRand() (0x4010F0, 69 call sites), has one
+  global state for every thread. Its state differed between every pair of runs from frame 3 or 4
+  on, even between the two identical ones, so other threads use it too.
+- One more difference between a recording and its normal-speed replay: at frame 13512 a
+  random-number call from 0xC921E0 came in the recording and not in the replay. Nothing in the
+  trace differed before it except appSRand's state.
+
+**Mode 3, now the default for new recordings:**
+- *Rendering in step with the game.* The flag behind OneFrameThreadLag is GSystemSettings
+  (0x13B0ED0) +0x70. It was found from the setting's name in the exe: the code that reads the ini
+  builds a table of names and field addresses, and the field is read in exactly one place, the
+  end-of-frame wait (0x9E026F). While the fixed step is on, TAShonored sets it to 0, so each frame
+  waits until it's drawn. It's put back when the fixed step goes off or TAShonored unloads, and
+  your ini isn't touched. The cost: the game and the rendering thread no longer overlap, so
+  fast-forward will be slower.
+- *appSRand per call site on the game thread,* like rand(). Other threads keep the shared one.
+  The traces list its callers too, marked with an S.
+- Files: `rand=persite srand=persite threadlag=0` on the fps= line. Tonight's mode-2 recordings
+  (`rand=persite` only), including the one that replayed to the end, still replay the way they
+  were recorded.
+
+**Fourth test (2026-11-29): still mode 2, by accident.** The new runs were branches of the mode-2
+recording that had replayed to the end. A branch has to keep its file's mode, because its first
+part was made under it. So every replay said "an older recording", and mode 3 is still untested.
+One replay went to the end again, and others didn't, at the places you'd expect from mode 2:
+- After the last map change, one blink (aim held, let go at frame 24169) happened in the recording
+  and not in the replays. The player was at the same spot to the last bit, so something in the
+  world was different (an NPC in the way, say). Both a normal-speed and a fast-forwarded replay did
+  the same thing, 75.895 units off, so it wasn't random from run to run. The recording's own run
+  had gone differently.
+- The fight in the Overseer office (spring razor, the rescue) drifted. That's NPCs, and they run on
+  random numbers and scripts.
+
+What the test did show:
+- appSRand matters on the game thread. In the one mode-3 recording's trace, about a dozen call
+  sites called it about 28,000 times each in 60 s, most in groups of three (random vectors). In
+  mode 2 they shared one state with the other threads.
+- The loading screen came 12 frames late in some replays. A map change waits for the next map to
+  load in the background, and that takes as long as the disk takes, so it can't be made exact.
+  The replay already waited for a late one (up to 30 frames). A loading screen that comes *early*
+  ended the replay. Now it's accepted too, if the recording's next one is at most 30 frames
+  ahead. The skipped frames' key presses and releases go in at the loading screen's first input,
+  so keys are up or down after the load as recorded, and the replay's own file skips those frame
+  numbers.
+- The panel now says so when a replay is of an older mode, and that its branches keep that mode.
+
+**Fifth test (2026-11-29): mode 3 works.** A fresh recording, two maps (24,923 frames), replayed
+once at normal speed and once fast-forwarded, with traces of the first 15,000 frames.
+- appSRand's state now matches in every run. In mode 2 it differed from frame 3.
+- The normal-speed and fast-forwarded replays drew the same random numbers up to frame 14623.
+  In mode 2 they differed from frame 421. At 14623 a group of calls (0x946D76, 0xC37E7D, then
+  more) moved by one frame, so something still depends on how fast frames come. The likely
+  suspect now is sound: a sound plays in real time, and code that waits for one to finish sees
+  it end at a different frame when frames come faster.
+- Both replays went to the end of the recording. They were out of sync near the end of the second
+  map (from frame 23230 or 24701, a tiny amount at first, 62 units at the very end).
+- Fast-forward is slower, as expected: 323 frames per second, against 420-660 before.
+- **Recording and replay differ at frame 12896.** Both replays agree with each other there, so
+  it's not random from run to run. Something about recording vs replaying differs. You let go of
+  the blink aim at frame 12880. From frame 12896, during the blink, the call site 0xC921E0 draws
+  more often in the replays than in the recording, again and again for hundreds of frames.
+  Nothing in the trace differs before it.
+
+**Sixth test (2026-11-29).** A fresh mode-3 recording, branches, replays, traces.
+- **A correction.** Until now this log called 0xC921E0 (and 0xC95266) UnrealScript's random
+  functions. They aren't. The function 0xC921E0 is in (0xC92040) takes five ordinary arguments,
+  one of them the global object 0x13DEB4C, and is called from C++ code at 0xC954E0, not from the
+  script interpreter. An attempt to name the "calling script" from its stack frame found nothing,
+  and was taken out again. What 0xC92040 does is unknown; it does floating-point math right before
+  the call. As an ordinary call site, mode 3 already gives it its own sequence.
+- In the first map, the runs now differ only by calls moving in time: some appSRand sites by one
+  frame, and three sites (0xC921E0, 0xC95266, 0xC9D283) by 12 and 125 frames between the recording
+  and its replays. With a sequence per site, a shift like that doesn't change anyone else's
+  numbers any more. What still matters is whatever made those calls come later.
+- Some of the recordings were made at 50% speed (the trace header says so). Then everything that
+  runs on real time (sound, menus, loading in the background) saw a different pace than at 100%.
+- A fast-forwarded replay was in sync to the end of the mission, and then stopped at the stats
+  screen: the recorded click came before the screen took clicks. The stats screen is a Flash menu
+  that animates in real time. **Now a replay runs at normal speed while the stats screen is
+  open**, and fast-forwards again after it.
+- Fast-forward ran at 280-375 frames per second.
+
+**Still to check:** a mission end in a fast-forwarded replay.

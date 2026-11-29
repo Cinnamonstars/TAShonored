@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <unordered_map>
 
 #include "game.h"
 #include "log.h"
@@ -129,8 +130,11 @@ std::atomic<bool> g_traceNameReady{false};
 // that. The extra levels matter because much of the game calls small shared helpers
 // (appFrand, appRandHelper, VRand) instead of rand() itself. A frame has about 100 calls from
 // a few dozen places, so a short list searched from the start is fast enough.
-// Game thread only (the rand hook and the trace both run there).
+// The engine's own generator appSRand() is listed too, its callers marked with an S.
+// Game thread only (the rand hooks and the trace all run there).
+enum class CallerKind : uint8_t { Rand, SRand };
 struct CallerCount {
+    CallerKind kind;
     uintptr_t stack[3];
     uint32_t count;
 };
@@ -139,15 +143,16 @@ CallerCount g_callers[kMaxCallers];
 int g_callerCount = 0;
 uint32_t g_callerOverflow = 0;  // calls from places that didn't fit in the list
 
-void CountCaller(const uintptr_t (&stack)[3]) {
+void CountCaller(const uintptr_t (&stack)[3], CallerKind kind = CallerKind::Rand) {
     for (int i = 0; i < g_callerCount; ++i) {
-        if (std::memcmp(g_callers[i].stack, stack, sizeof(stack)) == 0) {
+        if (g_callers[i].kind == kind && std::memcmp(g_callers[i].stack, stack, sizeof(stack)) == 0) {
             ++g_callers[i].count;
             return;
         }
     }
     if (g_callerCount < kMaxCallers) {
         CallerCount& c = g_callers[g_callerCount++];
+        c.kind = kind;
         std::memcpy(c.stack, stack, sizeof(stack));
         c.count = 1;
     } else {
@@ -157,6 +162,122 @@ void CountCaller(const uintptr_t (&stack)[3]) {
 
 constexpr uint32_t kFnvOffset = 2166136261u;
 constexpr uint32_t kFnvPrime = 16777619u;
+
+// --- Who gets which random number (devlog section 20) ---
+// The game's game-thread rand() calls all share one sequence, so one call coming a frame early
+// hands every later number to a different caller, and sooner or later something that matters gets
+// a different one: a camera shake after a big landing, a camera that's 1 unit off, then a blink
+// that lands elsewhere. Measured in the traces: the first such call is usually NPC face animation.
+// 0x93CA80/0x93CC70 are Arkane's NPC face animation (eye blinks and eye movement); 0x9532A0 and
+// 0x94ED90 are next to it in their character component code and wobble the same way (what they
+// animate isn't known). All run from a job queue that still wobbles by a frame (section 8).
+// Other sites wobble too, more rarely (a call at 0x961333, one at 0xB79064 that moves with the
+// faces), hence mode 2 below. The face call sites, by the function they're in:
+constexpr uintptr_t kFaceRandSites[] = {
+    0x9533A4, 0x9533EB,  // 0x9532A0
+    0x93CB98,            // 0x93CA80
+    0x93CF04, 0x93CF3A, 0x93D0F8, 0x93D125, 0x93D16D, 0x93D241, 0x93D267,  // 0x93CC70
+};
+// 0x94ED90 calls appFrand() (0x401090, rand() / RAND_MAX as a float) instead, so rand() returns
+// into appFrand. appFrand has an ebp frame: the stack walk's next entry is where it was called from.
+constexpr uintptr_t kFrandReturn = 0x40109A;
+constexpr uintptr_t kFaceFrandSites[] = {0x94F005, 0x94F019, 0x94F0BA};
+
+// Small shared helpers that call rand() for the rest of the game, like appFrand. Each has an ebp
+// frame (checked in the exe: push ebp / mov ebp, esp, or the 16-byte aligned version of it), so
+// the stack walk's second entry is the helper's caller. Measured in the traces of 2026-11-28.
+constexpr uintptr_t kHelperReturns[] = {
+    0x40109A,                      // appFrand (0x401090)
+    0x401967,                      // 0x4018D0
+    0x402266, 0x402281, 0x40229C,  // 0x402240 (three numbers: probably a random vector)
+    0x408767,                      // 0x408740
+    0x410DCB, 0x410DE6,            // 0x410D90
+};
+
+bool IsHelper(uintptr_t returnAddress) {
+    for (uintptr_t r : kHelperReturns) {
+        if (returnAddress == r) return true;
+    }
+    return false;
+}
+
+// `caller` = who called the helper, when returnAddress is in one (else 0).
+bool IsFaceSite(uintptr_t returnAddress, uintptr_t caller) {
+    for (uintptr_t site : kFaceRandSites) {
+        if (returnAddress == site) return true;
+    }
+    if (returnAddress != kFrandReturn) return false;
+    for (uintptr_t site : kFaceFrandSites) {
+        if (caller == site) return true;
+    }
+    return false;
+}
+
+// How game-thread rand() calls get their numbers while loads are reseeded ([Research] and every
+// recording; a replay uses its recording's). Outside that, always the game's own sequence.
+//   0: one sequence for everyone, the game's own (recordings before facerand=);
+//   1: the faces get their own sequence, everyone else shares the game's (facerand=1);
+//   2: every call site gets its own sequence (rand=persite, devlog section 20). A helper's calls
+//      are told apart by the helper's caller, so appFrand's callers don't share one either.
+//   3: as 2, and the engine's appSRand() too, on the game thread (srand=persite, see below).
+// From 1 on the faces' calls aren't counted or hashed: they're known to wobble.
+std::atomic<int> g_randMode{3};
+uint32_t g_faceHold = 0;  // game thread only: mode 1's face sequence
+// Modes 2 and 3: each site's state, by (return address, helper caller). Game thread only; cleared
+// at each reseed, and a site starts from the seed mixed with its address, so sites that start at
+// the same moment don't all draw the same numbers.
+std::unordered_map<uint64_t, uint32_t> g_siteHold;
+std::unordered_map<uintptr_t, uint32_t> g_srandSiteHold;  // mode 3: appSRand's, by return address
+uint32_t g_siteSeed = 0;
+
+int NextRand(uint32_t& hold) {  // msvcr90's rand(): holdrand = holdrand * 214013 + 2531011, bits 16-30
+    hold = hold * 214013u + 2531011u;
+    return int((hold >> 16) & 0x7FFF);
+}
+
+uint32_t StartState(uint64_t key) { return g_siteSeed ^ uint32_t((key * 0x9E3779B97F4A7C15ull) >> 32); }
+
+int SiteRand(uintptr_t returnAddress, uintptr_t caller) {
+    uint64_t key = (uint64_t(caller) << 32) | returnAddress;
+    auto [it, added] = g_siteHold.try_emplace(key, 0u);
+    if (added) it->second = StartState(key);
+    return NextRand(it->second);
+}
+
+// --- The engine's own generator, appSRand() (0x4010F0) ---
+// Unreal's second random number generator: one global state (GSRandSeed), shared by every thread
+// that calls it, 69 call sites. Measured: GSRandSeed differs between two runs from frame 3 or 4 on,
+// even between two runs whose rand() numbers matched for all 15,000 traced frames, so other
+// threads use it too. Mode 3 gives the game thread's calls their own sequence per call site; other
+// threads keep the shared one. The function, from the exe:
+//     GSRandSeed = GSRandSeed * 196314165 + 907633515;
+//     return float(1.0 + 23 random mantissa bits) - 1.0;   // [0, 1)
+constexpr uintptr_t kAppSRandFn = 0x4010F0;
+constexpr uint8_t kAppSRandBytes[] = {0x53, 0x8B, 0xDC, 0x83, 0xEC, 0x08, 0x83, 0xE4, 0xF0, 0x83, 0xC4, 0x04,
+                                      0x55, 0x8B, 0x6B, 0x04, 0x89, 0x6C, 0x24, 0x04, 0x8B, 0xEC, 0x83, 0xEC,
+                                      0x10, 0xA1, 0xA8, 0x91, 0x38, 0x01};  // ... mov eax, [GSRandSeed]
+
+float NextSRand(uint32_t& seed) {
+    seed = seed * 196314165u + 907633515u;
+    uint32_t bits = (seed & 0x007FFFFFu) | 0x3F800000u;  // a float in [1, 2)
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value - 1.0f;
+}
+
+// --- Rendering in step with the game ---
+// GSystemSettings (0x13B0ED0) +0x70 is bAllowOneFrameThreadLag, the [SystemSettings]
+// OneFrameThreadLag=True in DishonoredEngine.ini. At the end of every frame the engine waits for
+// the rendering thread (FFrameEndSync, its only reader, at 0x9E026F), but with this on only for
+// the frame *before*: the rendering thread may still be drawing the last frame when the next one
+// starts. Anything the game decides from what was drawn ("was this seen lately") can then land a
+// frame apart depending on how fast frames come. Measured: one random-number call (0xB79064)
+// moved by a frame between fast-forwarded and normal-speed runs, and was the same in two runs at
+// the same speed. So while the fixed step is on, it's switched off, and put back after.
+constexpr uintptr_t kAllowOneFrameThreadLag = 0x13B0F40;
+bool g_threadLagUsable = false;  // it held 0 or 1 when we looked (Install)
+bool g_threadLagOff = false;     // game thread only: we switched it off
+int32_t g_savedThreadLag = 1;
 
 bool OnGameThread() { return GetCurrentThreadId() == g_gameThread.load(std::memory_order_relaxed); }
 
@@ -189,21 +310,81 @@ int __cdecl HookedRand() {
     if (gameThread && !g_loadSeeded && g_reseedOnLoad.load(std::memory_order_relaxed) && game::IsLoading()) {
         ReseedAtLoadStart();
     }
-    int r = g_origRand();
-    if (gameThread) {
+    if (!gameThread) {
+        g_otherRandCalls.fetch_add(1, std::memory_order_relaxed);
+        return g_origRand();
+    }
+    uintptr_t returnAddress = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    int mode = g_reseedOnLoad.load(std::memory_order_relaxed) ? g_randMode.load(std::memory_order_relaxed) : 0;
+    uintptr_t caller = 0;
+    if (mode != 0 && IsHelper(returnAddress)) {
+        uintptr_t stack[2];  // [0] = into the helper, [1] = the helper's caller
+        WalkStack(frame, stack);
+        caller = stack[1];
+    }
+    bool face = mode != 0 && IsFaceSite(returnAddress, caller);
+    int r;
+    if (mode >= 2) {
+        r = SiteRand(returnAddress, caller);
+    } else if (face) {
+        r = NextRand(g_faceHold);
+    } else {
+        r = g_origRand();
+    }
+    if (!face) {  // the faces' calls aren't counted or hashed
         g_gameRandCalls.store(g_gameRandCalls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         uint32_t h = g_gameRandHash.load(std::memory_order_relaxed);
         g_gameRandHash.store((h ^ uint32_t(r)) * kFnvPrime, std::memory_order_relaxed);
-        if (g_trace) {
-            uintptr_t stack[3];
-            WalkStack(frame, stack);
-            stack[0] = reinterpret_cast<uintptr_t>(_ReturnAddress());  // exact, whatever the walk found
-            CountCaller(stack);
-        }
-    } else {
-        g_otherRandCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (g_trace) {  // the trace lists the faces' calls too
+        uintptr_t stack[3];
+        WalkStack(frame, stack);
+        stack[0] = returnAddress;  // exact, whatever the walk found
+        CountCaller(stack);
     }
     return r;
+}
+
+using AppSRandFn = float(__cdecl*)();
+AppSRandFn g_origAppSRand = nullptr;
+
+float __cdecl HookedAppSRand() {
+    uintptr_t frame;
+    __asm mov frame, ebp
+    if (!OnGameThread()) return g_origAppSRand();
+    uintptr_t returnAddress = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    float value;
+    if (g_reseedOnLoad.load(std::memory_order_relaxed) && g_randMode.load(std::memory_order_relaxed) >= 3) {
+        auto [it, added] = g_srandSiteHold.try_emplace(returnAddress, 0u);
+        if (added) it->second = StartState(returnAddress ^ 0x5352414Eull);  // apart from rand()'s sites
+        value = NextSRand(it->second);
+    } else {
+        value = g_origAppSRand();
+    }
+    if (g_trace) {
+        uintptr_t stack[3];
+        WalkStack(frame, stack);
+        stack[0] = returnAddress;
+        CountCaller(stack, CallerKind::SRand);
+    }
+    return value;
+}
+
+void ApplyThreadLag(bool off) {  // game thread, at the start of a frame
+    if (!g_threadLagUsable) return;
+    volatile int32_t& lag = Global<int32_t>(kAllowOneFrameThreadLag);
+    if (off) {
+        if (!g_threadLagOff) {
+            g_savedThreadLag = lag;
+            g_threadLagOff = true;
+            LOG("Rendering in step with the game: OneFrameThreadLag off (it was %d)", g_savedThreadLag);
+        }
+        lag = 0;  // every frame, in case the video options set it again
+    } else if (g_threadLagOff) {
+        lag = g_savedThreadLag;
+        g_threadLagOff = false;
+        LOG("OneFrameThreadLag back to %d", g_savedThreadLag);
+    }
 }
 
 void __cdecl HookedSrand(unsigned seed) {
@@ -262,7 +443,14 @@ void StartTrace() {
             "# each line is written at the start of a frame, before the world ticks; rand counts are\n"
             "# the calls since the previous line, rand_hash covers every game-thread call since the reseed\n"
             "# after | : game-thread rand() callers since the previous line, as\n"
-            "# return address<its caller<the caller above:count\n");
+            "# return address<its caller<the caller above:count; S... = appSRand() callers\n"
+            "# random numbers: %s (from 1 on the face animation's calls are listed after | but not\n"
+            "# counted in rand_game or rand_hash)\n",
+            !g_reseedOnLoad          ? "0, the game's own sequence"
+            : g_randMode == 1        ? "1, faces apart"
+            : g_randMode == 2        ? "2, a sequence per call site"
+            : g_randMode == 3        ? "3, a sequence per call site, appSRand's too, rendering in step"
+                                     : "0, the game's own sequence");
     LOG("Trace started: %s", name);
 }
 
@@ -279,12 +467,14 @@ void WriteTraceLine(double deltaSeconds, uint32_t gameCalls, uint32_t otherCalls
     }
     // Callers sorted by address, so two traces list them in the same order.
     std::sort(g_callers, g_callers + g_callerCount, [](const CallerCount& a, const CallerCount& b) {
+        if (a.kind != b.kind) return a.kind < b.kind;  // rand's, then appSRand's
         return std::lexicographical_compare(a.stack, a.stack + 3, b.stack, b.stack + 3);
     });
     fprintf(g_trace, " |");
     for (int i = 0; i < g_callerCount; ++i) {
         const CallerCount& c = g_callers[i];
-        fprintf(g_trace, " %X<%X<%X:%u", unsigned(c.stack[0]), unsigned(c.stack[1]), unsigned(c.stack[2]), c.count);
+        fprintf(g_trace, " %s%X<%X<%X:%u", c.kind == CallerKind::SRand ? "S" : "", unsigned(c.stack[0]),
+                unsigned(c.stack[1]), unsigned(c.stack[2]), c.count);
     }
     if (g_callerOverflow) fprintf(g_trace, " other:%u", g_callerOverflow);
     fputc('\n', g_trace);
@@ -308,6 +498,10 @@ void Reseed() {
     uint32_t seed = g_seed;
     g_origSrand(seed);                   // this thread's rand() state
     Global<int32_t>(kSRandSeed) = int32_t(seed);  // the engine's appSRand() state
+    g_faceHold = seed;                   // the faces' own sequence (mode 1)
+    g_siteHold.clear();                  // every call site's own sequence (modes 2 and 3)
+    g_srandSiteHold.clear();             // ...and appSRand's (mode 3)
+    g_siteSeed = seed;
     g_gameRandHash = kFnvOffset;
     g_lastGameCalls = g_gameRandCalls;  // so the trace's first line counts from here
     g_lastOtherCalls = g_otherRandCalls;
@@ -368,6 +562,7 @@ void BeforeFrame() {
     bool fixed = wanted || Global<int32_t>(kIsBenchmarking) != 0;
     timectl::SetFixedMode(fixed);
     if (fixed) timectl::OnFixedFrame(Global<double>(kFixedDeltaTime), g_lockstepWanted);
+    ApplyThreadLag(fixed && g_reseedOnLoad && g_randMode >= 3);
 
     // Loads are reseeded twice: when the loading screen appears (or at the load's first random
     // number, see HookedRand), and when it ends, the first well-defined moment after a load.
@@ -464,8 +659,20 @@ bool Install() {
     if (MH_CreateHook(reinterpret_cast<void*>(kUpdateTimeFn), reinterpret_cast<void*>(&HookedUpdateTime),
                       reinterpret_cast<void**>(&g_origUpdateTime)) != MH_OK ||
         MH_CreateHook(rand, reinterpret_cast<void*>(&HookedRand), reinterpret_cast<void**>(&g_origRand)) != MH_OK ||
-        MH_CreateHook(srand, reinterpret_cast<void*>(&HookedSrand), reinterpret_cast<void**>(&g_origSrand)) != MH_OK ||
-        MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+        MH_CreateHook(srand, reinterpret_cast<void*>(&HookedSrand), reinterpret_cast<void**>(&g_origSrand)) != MH_OK) {
+        LOG("Determinism: hooks failed");
+        return false;
+    }
+    // appSRand and the thread lag flag only if they look the way they did when measured.
+    if (std::memcmp(reinterpret_cast<const void*>(kAppSRandFn), kAppSRandBytes, sizeof(kAppSRandBytes)) != 0 ||
+        MH_CreateHook(reinterpret_cast<void*>(kAppSRandFn), reinterpret_cast<void*>(&HookedAppSRand),
+                      reinterpret_cast<void**>(&g_origAppSRand)) != MH_OK) {
+        LOG("Determinism: appSRand not hooked (unexpected code at %08X)", unsigned(kAppSRandFn));
+    }
+    int32_t lag = Global<int32_t>(kAllowOneFrameThreadLag);
+    g_threadLagUsable = lag == 0 || lag == 1;
+    if (!g_threadLagUsable) LOG("Determinism: OneFrameThreadLag reads %d, leaving it alone", lag);
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         LOG("Determinism: hooks failed");
         return false;
     }
@@ -489,6 +696,10 @@ void WaitIdle() {
         Global<double>(kFixedDeltaTime) = g_originalFixedDelta;
         g_fixedApplied = false;
         timectl::SetFixedMode(false);
+    }
+    if (g_threadLagOff) {
+        Global<int32_t>(kAllowOneFrameThreadLag) = g_savedThreadLag;
+        g_threadLagOff = false;
     }
 }
 
@@ -548,9 +759,13 @@ void SetForcedForInputs(bool on) {
         g_fixedWanted = true;
         g_lockstepWanted = true;
         g_reseedOnLoad = true;
+    } else {
+        g_randMode = 3;  // back to the default after a replay of an older recording
     }
     g_forced = on;
 }
+void SetRandMode(int mode) { g_randMode = std::clamp(mode, 0, 3); }
+int RandMode() { return g_randMode; }
 bool ControlsLocked() { return g_forced; }
 void SetFpsOverride(float fps) { g_fpsOverride = fps; }
 uint32_t Seed() { return g_seed; }

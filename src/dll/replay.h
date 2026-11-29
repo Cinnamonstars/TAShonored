@@ -5,7 +5,7 @@
 
 // Input recording and replay (milestone 5, docs/devlog.md section 9).
 //
-// Recording starts at a save load: arm it, load a save, and from the first frame after the
+// Recording starts at a load: arm it, load a save, and from the first frame after the
 // loading screen (frame 0, the same moment the random numbers are reseeded) every input event
 // the game receives is written to a text file, tagged with its frame. Each frame also gets a
 // checkpoint (the player's position, velocity, view and the random-number hash).
@@ -14,6 +14,11 @@
 // the recorded events are handed to the game instead of your real input. Each frame is compared
 // with its checkpoint, so the panel can say whether the replay is still in sync, and if not,
 // from which frame.
+//
+// Loading screens (devlog section 19): a recording goes on through them ([Replay] ThroughLoads),
+// across maps and missions. The loading screen's own frames aren't recorded; the frame numbers just
+// go on, and a "load" line marks where the next map starts. A replay goes through them too, and
+// presses the key that gets past "press any key" itself.
 //
 // Take over: a replay also writes its own recording as it plays (the events it hands over, the
 // answers the game got, this run's checkpoints) to a temporary ".part" file. Taking over switches
@@ -75,6 +80,11 @@ void TakeOver();          // replaying -> recording from the next frame (with yo
 bool TakeOverPending();   // asked for, waiting for the next frame (e.g. while paused)
 bool TakeOverAtEnd();     // a replay that reaches its last frame takes over by itself
 void ToggleTakeOverAtEnd();  // saved
+// A recording goes on through loading screens (map changes, deaths, quickloads): [Replay]
+// ThroughLoads, on by default. Off: it ends where the next load begins. A replay always goes
+// through the loading screens its recording has, whatever this says.
+bool ThroughLoads();
+void ToggleThroughLoads();  // saved
 std::string LastFile();    // the last recording's file name
 uint32_t RecordedFrames();  // frames so far in the current (or last) recording
 // The recordings of the current mission and map, newest first: the folder
@@ -98,6 +108,8 @@ struct ReplayStatus {
     bool finished = false;            // the last replay ran to its end
     int32_t takeOverFrame = -1;       // taken over: the first frame of your own input (-1 = not)
     int32_t pauseAt = -1;             // fast-forwarding to this frame, then pausing (-1 = no)
+    bool loading = false;             // going through one of the recording's loading screens
+    std::string loadingMap;           // ...to this map
 };
 ReplayStatus Status();
 

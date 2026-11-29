@@ -58,7 +58,15 @@ bool ControlsLocked();
 void SetFpsOverride(float fps);  // a replay's fps for the coming frames (0 = back to normal)
 uint32_t Seed();                 // what reseeding uses ([Research] Seed)
 void SetSeed(uint32_t seed);     // saved; not while inputs are recorded
-uint32_t RandHash();  // hash of every game-thread rand() result since the last reseed
+// How game-thread rand() calls get their numbers while loads are reseeded, so that one caller's
+// one-frame wobble can't shift everyone else's (devlog section 20): 0 = the game's one sequence,
+// 1 = NPC face animation apart, 2 = a sequence per call site, 3 = that plus appSRand's game-thread
+// calls per site and rendering in step with the game (OneFrameThreadLag off while the fixed step
+// is on; the default). A replay sets its recording's (facerand=1 / rand=persite /
+// srand=persite in the file), SetForcedForInputs(false) goes back to 3.
+void SetRandMode(int mode);
+int RandMode();
+uint32_t RandHash();  // hash of every game-thread rand() result since the last reseed (not the faces')
 bool LastLoadRng(uint32_t& calls, uint32_t& hash);  // the last load's random numbers (false if unknown)
 
 // --- Trace (research only; off unless [Research] WriteTraces) ---

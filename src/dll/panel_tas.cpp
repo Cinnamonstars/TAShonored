@@ -42,6 +42,13 @@ void DrawTakeOverAtEnd() {
     if (ImGui::Checkbox("Take over at the end##takeoverend", &atEnd)) replay::ToggleTakeOverAtEnd();
 }
 
+// The "through loading screens" checkbox: a recording goes on across map changes, deaths and
+// quickloads, or ends where the next load begins (for practicing one stretch).
+void DrawThroughLoads() {
+    bool on = replay::ThroughLoads();
+    if (ImGui::Checkbox("Keep recording through loading screens##throughloads", &on)) replay::ToggleThroughLoads();
+}
+
 // The Rewind button: replays the recording from its save up to a few seconds back and pauses.
 void DrawRewindButton(const char* what) {
     char label[96];
@@ -137,6 +144,8 @@ void DrawInputs(bool interactive) {
             }
             DrawPauseAt(selected < int(files.size()) ? files[selected] : std::string());
             DrawTakeOverAtEnd();
+            ImGui::SameLine();
+            DrawThroughLoads();
             if (!last.empty()) DrawRewindButton("the last recording ");
             replay::ReplayStatus s = replay::Status();
             if (s.finished) {
@@ -162,7 +171,12 @@ void DrawInputs(bool interactive) {
         }
         case replay::Mode::Replaying: {
             replay::ReplayStatus s = replay::Status();
-            ImGui::TextColored(kInfo, "REPLAYING frame %u of %u", s.frame, s.frames);
+            if (s.loading) {
+                ImGui::TextColored(kInfo, "REPLAYING: loading screen to %s (the replay presses the key itself)",
+                                   s.loadingMap.c_str());
+            } else {
+                ImGui::TextColored(kInfo, "REPLAYING frame %u of %u", s.frame, s.frames);
+            }
             ImGui::SameLine();
             if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##playstop").c_str())) replay::Stop();
             ImGui::SameLine();
@@ -192,7 +206,9 @@ void DrawInputs(bool interactive) {
             if (ImGui::Button(("Stop" + KeyHint(Action::StopInputs) + "##recstop").c_str())) replay::Stop();
             ImGui::SameLine();
             DrawRewindButton("");
-            ImGui::TextDisabled("%s, ends by itself at the next loading screen", last.c_str());
+            ImGui::TextDisabled(replay::ThroughLoads() ? "%s, goes on through loading screens until you stop it"
+                                                       : "%s, ends by itself at the next loading screen",
+                                last.c_str());
             if (replay::ReplayStatus s = replay::Status(); s.takeOverFrame >= 0) {
                 ImGui::TextDisabled("Branch of %s: replayed up to frame %d, your own input from there",
                                     s.file.c_str(), s.takeOverFrame);

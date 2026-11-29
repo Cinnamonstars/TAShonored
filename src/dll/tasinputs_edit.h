@@ -30,7 +30,8 @@ Token ParseToken(const std::string& text);
 // A frame's lines. The optional strings are a line's text after "<word> <frame>" (e.g. " 250"
 // for "fps 12 250"); an empty optional means the file has no such line on this frame.
 struct Frame {
-    std::optional<std::string> fps, check, keys, cursor;
+    // `load`: a loading screen comes before this frame (a recording through several maps).
+    std::optional<std::string> load, fps, check, keys, cursor;
     std::vector<Token> events;
     std::vector<std::string> extra;  // lines this file doesn't know, kept after the frame's lines
 };
@@ -47,7 +48,6 @@ struct Doc {
     // The piano roll, rebuilt after every change (Rebuild):
     std::vector<std::string> columns;        // keys shown: those pressed in the file, plus added ones
     std::vector<std::vector<uint8_t>> held;  // [column][frame]: held after that frame's events
-    std::vector<uint8_t> heldBefore;         // [column]: already held before frame 0
     std::vector<float> fpsAt;                // [frame]
     std::vector<double> timeAt;              // [frame]: game seconds at the frame's start
 };
@@ -58,6 +58,10 @@ bool Save(const std::wstring& path, const Doc& doc, std::string& error);
 void Rebuild(Doc& doc);  // the piano roll from the frames (Load and the edits call it)
 
 bool IsMouseButton(const std::string& key);
+// Was the column's key held before `frame`'s events (by `held`, a column of Doc::held or an edit
+// of it)? The frame before says, except on frame 0 and after a loading screen: there the key's
+// first event says (a Released or Repeat means it was already down), or else the key reads.
+bool HeldBefore(const Doc& doc, size_t column, const std::vector<uint8_t>& held, uint32_t frame);
 int AddColumn(Doc& doc, const std::string& key);  // its index (an existing column's, if it's there)
 
 // Edits. Frames are clamped to the file; `from` <= `to`.
@@ -66,7 +70,11 @@ void SetHeld(Doc& doc, int column, uint32_t from, uint32_t to, bool held);
 float MouseAxis(const Doc& doc, uint32_t frame, const char* axis);
 void SetMouseAxis(Doc& doc, uint32_t frame, const char* axis, float value);  // 0 removes it
 void InsertFrames(Doc& doc, uint32_t at, uint32_t count);  // before `at`; they continue frame at-1
-void DeleteFrames(Doc& doc, uint32_t at, uint32_t count);
+// False (and nothing deleted) if a loading screen is among them: the frames before and after one
+// are in different maps.
+bool DeleteFrames(Doc& doc, uint32_t at, uint32_t count);
+// The map a loading screen before this frame leads to ("" if there's none before it).
+std::string LoadsInto(const Doc& doc, uint32_t frame);
 
 // The events on a frame that aren't a column's or the mouse axes' (the wheel, gamepad, typed
 // characters of keys without a column...): how many, and their text joined with " | ".

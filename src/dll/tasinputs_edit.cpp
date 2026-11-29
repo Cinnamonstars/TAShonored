@@ -86,6 +86,25 @@ KeySet KeysAt(const Doc& doc, uint32_t frame) {
 }
 
 bool IsOwn(const Token& t, const std::string& key) { return t.kind == 'K' && t.plain && t.name == key; }
+
+// The frames a key's state can't be followed into from the frame before: frame 0, and the first
+// frame after each loading screen, whose own input isn't recorded (devlog section 19).
+bool StartsStretch(const Doc& doc, uint32_t f) { return f == 0 || (f < doc.frames.size() && doc.frames[f].load); }
+
+// Whether a key was already down when such a frame started: pressed before the recording, or
+// during the loading screen (the key that got past it, say). Its first event up to the next
+// loading screen tells: a Released or a Repeat means it was down. With no events, the key reads.
+bool StartHeld(const Doc& doc, size_t column, uint32_t start) {
+    const std::string& key = doc.columns[column];
+    for (uint32_t f = start; f < doc.frames.size(); ++f) {
+        if (f > start && doc.frames[f].load) break;
+        for (const Token& t : doc.frames[f].events) {
+            if (IsOwn(t, key) && t.event >= 0 && t.event <= 2) return t.event != 0;
+        }
+    }
+    int vk = keynames::VirtualKeyOf(key);
+    return vk && (StateOf(KeysAt(doc, start), vk) & 0x8000) != 0;
+}
 bool IsAxis(const Token& t, const char* axis) { return t.kind == 'A' && t.plain && t.name == axis; }
 bool IsWheel(const std::string& key) { return key == "MouseScrollUp" || key == "MouseScrollDown"; }
 bool IsButtonRepeat(const Token& t) { return t.kind == 'K' && t.plain && t.event == 2 && IsMouseButton(t.name); }
@@ -95,10 +114,11 @@ void MarkEdited(Doc& doc, uint32_t frame) {
 }
 
 // The character Windows types for a press (the game gets it as an InputChar right after the
-// key): letters (capitals with Shift), digits, space, Enter, Escape, Tab, BackSpace. Shifted
-// digits give symbols that depend on the keyboard layout, so those get none. -1 = none.
-int TypedCharacter(const std::string& key, bool shift) {
-    if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z') return shift ? key[0] : key[0] - 'A' + 'a';
+// key): letters (capitals with Shift, or without it while Caps Lock is on), digits, space, Enter,
+// Escape, Tab, BackSpace. Shifted digits give symbols that depend on the keyboard layout, so those
+// get none. -1 = none.
+int TypedCharacter(const std::string& key, bool shift, bool capsLock) {
+    if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z') return shift != capsLock ? key[0] : key[0] - 'A' + 'a';
     int vk = keynames::VirtualKeyOf(key);
     if (vk >= '0' && vk <= '9') return shift ? -1 : vk;
     if (key == "SpaceBar") return 0x20;
@@ -114,6 +134,9 @@ bool ShiftHeld(const Doc& doc, uint32_t frame) {
     return (StateOf(keys, 0xA0) | StateOf(keys, 0xA1)) & 0x8000;  // VK_LSHIFT, VK_RSHIFT
 }
 
+// Caps Lock is on: its toggle bit (measured: a recording with it on types "a" for Shift+A).
+bool CapsLockOn(const Doc& doc, uint32_t frame) { return StateOf(KeysAt(doc, frame), 0x14) & 1; }  // VK_CAPITAL
+
 // Rewrites one frame's events for `column` so they match `desired` (held after each frame):
 // a Pressed where it starts, a Released where it ends, a Repeat on every held frame of a mouse
 // button. The column's other events (and their typed characters) are taken out first. New
@@ -122,7 +145,7 @@ bool ShiftHeld(const Doc& doc, uint32_t frame) {
 void RegenerateFrame(Doc& doc, int column, const std::vector<uint8_t>& desired, uint32_t f) {
     const std::string& key = doc.columns[size_t(column)];
     bool mouse = IsMouseButton(key);
-    bool before = f > 0 ? desired[f - 1] != 0 : doc.heldBefore[size_t(column)] != 0;
+    bool before = HeldBefore(doc, size_t(column), desired, f);
     bool now = desired[f] != 0;
     std::vector<Token>& events = doc.frames[f].events;
     std::vector<Token> kept;
@@ -148,7 +171,7 @@ void RegenerateFrame(Doc& doc, int column, const std::vector<uint8_t>& desired, 
     std::vector<Token> messages, polled;
     if (now && !before) {
         messages.push_back(ParseToken("K " + key + " Pressed"));
-        int character = TypedCharacter(key, ShiftHeld(doc, f));
+        int character = TypedCharacter(key, ShiftHeld(doc, f), CapsLockOn(doc, f));
         if (character >= 0) {
             char text[16];
             snprintf(text, sizeof(text), "C %X", unsigned(character));
@@ -170,12 +193,11 @@ struct FileKey {
     std::vector<uint8_t> held, presses;
 };
 
-FileKey FileKeyOf(const std::vector<uint8_t>& held, bool heldBefore, uint32_t from) {
+FileKey FileKeyOf(const Doc& doc, size_t column, const std::vector<uint8_t>& held, uint32_t from) {
     FileKey file;
-    for (size_t f = from; f < held.size(); ++f) {
-        bool before = f > 0 ? held[f - 1] != 0 : heldBefore;
+    for (uint32_t f = from; f < held.size(); ++f) {
         file.held.push_back(held[f]);
-        file.presses.push_back(held[f] && !before);
+        file.presses.push_back(held[f] && !HeldBefore(doc, column, held, f));
     }
     return file;
 }
@@ -193,12 +215,10 @@ void RecomputeKeys(Doc& doc, int column, const std::vector<uint8_t>& desired, ui
     if (!vk || from >= doc.frames.size()) return;
     KeySet original = from > 0 ? KeysAt(doc, from - 1) : KeySet{};  // the file's reads, carried along
     KeySet written = original;                                       // the reads as rewritten
-    bool before = from > 0 ? desired[from - 1] != 0 : doc.heldBefore[size_t(column)] != 0;
     bool flip = false;  // one press more or less than the file has, from here on
     for (uint32_t f = from; f < doc.frames.size(); ++f) {
         bool now = desired[f] != 0;
-        bool pressed = now && !before;
-        before = now;
+        bool pressed = now && !HeldBefore(doc, size_t(column), desired, f);
         if (pressed != (file.presses[f - from] != 0)) flip = !flip;
         Frame& frame = doc.frames[f];
         if (frame.keys) original = ParseKeys(*frame.keys);
@@ -247,6 +267,10 @@ std::string NameOf(const std::wstring& path) {
 }
 
 }  // namespace
+
+bool HeldBefore(const Doc& doc, size_t column, const std::vector<uint8_t>& held, uint32_t frame) {
+    return StartsStretch(doc, frame) ? StartHeld(doc, column, frame) : held[frame - 1] != 0;
+}
 
 Token ParseToken(const std::string& text) {
     Token t;
@@ -315,14 +339,14 @@ bool Load(const std::wstring& path, Doc& doc, std::string& error) {
             doc.trailer.push_back(line);
             continue;
         }
-        // "<frame> ...", or "check|keys|cursor|fps <frame> ...": a frame's line.
-        const char* words[] = {"check ", "keys ", "cursor ", "fps "};
+        // "<frame> ...", or "check|keys|cursor|fps|load <frame> ...": a frame's line.
+        const char* words[] = {"check ", "keys ", "cursor ", "fps ", "load "};
         int word = -1;
         size_t numberAt = 0;
         if (!line.empty() && std::isdigit(static_cast<unsigned char>(line[0]))) {
-            word = 4;
+            word = 5;
         } else {
-            for (int i = 0; i < 4 && word < 0; ++i) {
+            for (int i = 0; i < 5 && word < 0; ++i) {
                 if (StartsWith(line, words[i])) {
                     word = i;
                     numberAt = std::strlen(words[i]);
@@ -353,6 +377,7 @@ bool Load(const std::wstring& path, Doc& doc, std::string& error) {
             case 1: fr.keys = text; break;
             case 2: fr.cursor = text; break;
             case 3: fr.fps = text; break;
+            case 4: fr.load = text; break;
             default:
                 for (size_t from = 0; from <= text.size();) {
                     size_t bar = text.find('|', from);
@@ -396,6 +421,7 @@ std::string Serialize(const Doc& doc) {
     for (size_t f = 0; f < doc.frames.size(); ++f) {
         const Frame& fr = doc.frames[f];
         std::string n = std::to_string(f);
+        if (fr.load) line("load " + n + *fr.load);  // the recorder writes it before the frame's other lines
         if (fr.fps) line("fps " + n + *fr.fps);
         // An edit changes what happens from its frame on, so the checkpoints there are dropped.
         if (fr.check && (!edited || int32_t(f) < doc.firstEdited)) line("check " + n + *fr.check);
@@ -452,28 +478,14 @@ void Rebuild(Doc& doc) {
         }
     }
     size_t columns = doc.columns.size();
-    // Held before frame 0: the key's first event is a Released or a Repeat (it was pressed
-    // before the recording started), or, with no events at all, the key reads say so.
-    doc.heldBefore.assign(columns, 0);
-    std::vector<uint8_t> decided(columns, 0);
-    for (const Frame& fr : doc.frames) {
-        for (const Token& t : fr.events) {
-            if (t.kind != 'K' || !t.plain || t.event < 0 || t.event > 2) continue;
-            auto found = index.find(t.name);
-            if (found == index.end() || decided[size_t(found->second)]) continue;
-            decided[size_t(found->second)] = 1;
-            doc.heldBefore[size_t(found->second)] = t.event != 0;
-        }
-    }
-    KeySet first = KeysAt(doc, 0);
-    for (size_t c = 0; c < columns; ++c) {
-        int vk = keynames::VirtualKeyOf(doc.columns[c]);
-        if (!decided[c] && vk) doc.heldBefore[c] = (StateOf(first, vk) & 0x8000) != 0;
-    }
-    // Held after each frame's events.
+    // Held after each frame's events. Frame 0 and the first frame after each loading screen
+    // start from what was already held then (StartHeld).
     doc.held.assign(columns, std::vector<uint8_t>(n, 0));
-    std::vector<uint8_t> state = doc.heldBefore;
+    std::vector<uint8_t> state(columns, 0);
     for (size_t f = 0; f < n; ++f) {
+        if (StartsStretch(doc, uint32_t(f))) {
+            for (size_t c = 0; c < columns; ++c) state[c] = StartHeld(doc, c, uint32_t(f));
+        }
         for (const Token& t : doc.frames[f].events) {
             if (t.kind != 'K' || !t.plain || (t.event != 0 && t.event != 1)) continue;
             if (auto found = index.find(t.name); found != index.end()) state[size_t(found->second)] = t.event == 0;
@@ -513,8 +525,7 @@ void SetHeld(Doc& doc, int column, uint32_t from, uint32_t to, bool held) {
     std::fill(desired.begin() + from, desired.begin() + to + 1, uint8_t(held));
     if (desired == doc.held[size_t(column)]) return;
     // The frame after the range changes too (its press or release is relative to this one).
-    Apply(doc, column, desired, from, std::min(to + 1, last),
-          FileKeyOf(doc.held[size_t(column)], doc.heldBefore[size_t(column)] != 0, from));
+    Apply(doc, column, desired, from, std::min(to + 1, last), FileKeyOf(doc, size_t(column), doc.held[size_t(column)], from));
     MarkEdited(doc, from);
     Rebuild(doc);
 }
@@ -568,7 +579,7 @@ void InsertFrames(Doc& doc, uint32_t at, uint32_t count) {
     // Every key stays as it was on the frame before.
     std::vector<std::vector<uint8_t>> desired = doc.held;
     for (size_t c = 0; c < desired.size(); ++c) {
-        uint8_t value = at > 0 ? desired[c][at - 1] : doc.heldBefore[c];
+        uint8_t value = at > 0 ? desired[c][at - 1] : uint8_t(StartHeld(doc, c, 0));
         desired[c].insert(desired[c].begin() + at, count, value);
     }
     doc.frames.insert(doc.frames.begin() + at, count, Frame{});
@@ -582,17 +593,20 @@ void InsertFrames(Doc& doc, uint32_t at, uint32_t count) {
     uint32_t last = std::min<uint32_t>(at + count, uint32_t(doc.frames.size()) - 1);
     for (size_t c = 0; c < desired.size(); ++c) {
         // Nothing is pressed or released differently: the reads carry on as they are.
-        Apply(doc, int(c), desired[c], at, last, FileKeyOf(desired[c], doc.heldBefore[c] != 0, at));
+        Apply(doc, int(c), desired[c], at, last, FileKeyOf(doc, c, desired[c], at));
     }
     MarkEdited(doc, at);
     Rebuild(doc);
 }
 
-void DeleteFrames(Doc& doc, uint32_t at, uint32_t count) {
+bool DeleteFrames(Doc& doc, uint32_t at, uint32_t count) {
     size_t n = doc.frames.size();
-    if (at >= n || count == 0) return;
+    if (at >= n || count == 0) return false;
     count = std::min<uint32_t>(count, uint32_t(n - at));
-    if (count == n) return;  // a recording needs at least one frame
+    if (count == n) return false;  // a recording needs at least one frame
+    for (uint32_t f = at; f < at + count; ++f) {
+        if (doc.frames[f].load) return false;  // a loading screen: before and after it are different maps
+    }
     std::vector<std::vector<uint8_t>> desired = doc.held;
     for (auto& column : desired) column.erase(column.begin() + at, column.begin() + at + count);
     // The reads after the cut are the file's from after the deleted frames, which were recorded
@@ -600,7 +614,7 @@ void DeleteFrames(Doc& doc, uint32_t at, uint32_t count) {
     // together with that frame's own press.
     std::vector<FileKey> file(desired.size());
     for (size_t c = 0; c < desired.size() && at + count < n; ++c) {
-        FileKey original = FileKeyOf(doc.held[c], doc.heldBefore[c] != 0, at);
+        FileKey original = FileKeyOf(doc, c, doc.held[c], at);
         uint8_t first = 0;
         for (uint32_t i = 0; i <= count; ++i) first ^= original.presses[i];
         file[c].presses.push_back(first);
@@ -623,6 +637,15 @@ void DeleteFrames(Doc& doc, uint32_t at, uint32_t count) {
     }
     MarkEdited(doc, std::min<uint32_t>(at, uint32_t(doc.frames.size()) - 1));
     Rebuild(doc);
+    return true;
+}
+
+std::string LoadsInto(const Doc& doc, uint32_t frame) {
+    if (frame >= doc.frames.size() || !doc.frames[frame].load) return {};
+    for (const std::string& word : SplitSpaces(*doc.frames[frame].load)) {
+        if (StartsWith(word, "map=")) return word.substr(4);
+    }
+    return "?";
 }
 
 int OtherEvents(const Doc& doc, uint32_t frame, std::string* text) {
@@ -650,13 +673,11 @@ KeyReadCheck CheckKeyReads(const Doc& doc) {
         int vk = keynames::VirtualKeyOf(doc.columns[c]);
         if (!vk) continue;
         KeySet reads;
-        bool before = doc.heldBefore[c] != 0;
         uint16_t previous = 0;
-        for (size_t f = 0; f < doc.frames.size(); ++f) {
+        for (uint32_t f = 0; f < doc.frames.size(); ++f) {
             if (doc.frames[f].keys) reads = ParseKeys(*doc.frames[f].keys);
             bool now = doc.held[c][f] != 0;
-            bool pressed = now && !before;
-            before = now;
+            bool pressed = now && !HeldBefore(doc, c, doc.held[c], f);
             uint16_t state = StateOf(reads, vk);
             if (((state & 0x8000) != 0) != now) {
                 ++result.heldMismatches;
@@ -666,7 +687,9 @@ KeyReadCheck CheckKeyReads(const Doc& doc) {
                     result.report += line;
                 }
             }
-            if (f > 0 && ((state ^ previous) & 1) != (pressed ? 1 : 0)) {
+            // After a loading screen the toggle can flip without a recorded press: its presses
+            // aren't recorded.
+            if (f > 0 && !doc.frames[f].load && ((state ^ previous) & 1) != (pressed ? 1 : 0)) {
                 ++result.toggleJumps;
                 if (jumpsReported++ < 5) {
                     snprintf(line, sizeof(line), "    frame %zu %s: toggle %u -> %u, %s\n", f, doc.columns[c].c_str(),

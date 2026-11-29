@@ -19,6 +19,15 @@ namespace {
 
 using tas::tasedit::Doc;
 
+// A keyboard auto-repeat (a Repeat event of a key that isn't a mouse button) of `key` on frame f.
+bool HasAutoRepeat(const Doc& doc, uint32_t f, const std::string& key) {
+    if (tas::tasedit::IsMouseButton(key)) return false;
+    for (const auto& t : doc.frames[f].events) {
+        if (t.kind == 'K' && t.plain && t.name == key && t.event == 2) return true;
+    }
+    return false;
+}
+
 void FindRecordings(const std::wstring& dir, std::vector<std::wstring>& out) {
     WIN32_FIND_DATAW found;
     HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &found);
@@ -138,6 +147,10 @@ int wmain(int argc, wchar_t** argv) {
         uint32_t n = uint32_t(doc.frames.size());
         for (size_t c = 0; c < doc.columns.size(); ++c) {
             for (uint32_t f : {n / 4, n / 2, n - n / 4 - 1}) {
+                // Letting go of a key drops its keyboard auto-repeat on that frame (Windows stops
+                // repeating a released key), and holding it again can't bring the repeat back. So
+                // an edit and its undo aren't the same bytes there, by design: step past those.
+                while (f + 1 < n && HasAutoRepeat(doc, f, doc.columns[c])) ++f;
                 bool held = doc.held[c][f] != 0;
                 std::string what = "hold " + doc.columns[c] + " at " + std::to_string(f);
                 ok &= Undoes(path, original, what.c_str(), [&](Doc& d) {

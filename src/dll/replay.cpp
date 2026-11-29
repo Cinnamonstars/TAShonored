@@ -46,6 +46,7 @@ std::atomic<bool> g_stopRequested{false};
 std::atomic<bool> g_replayRequested{false};  // ToggleReplay from the panel: handled in Tick()
 std::atomic<bool> g_takeOverRequested{false};  // TakeOver(): handled at the next frame (game thread)
 std::atomic<int> g_takeOverAtEnd{-1};          // [Replay] TakeOverAtEnd; -1 until Tick() has read it
+std::atomic<int> g_throughLoads{-1};           // [Replay] ThroughLoads; -1 until Tick() has read it (= on)
 std::atomic<uint32_t> g_framesSoFar{0};
 
 // The last recording (its name for the panel, its full path for Rewind) and the recording being
@@ -224,6 +225,12 @@ POINT g_cursor{}, g_writtenCursor{};
 bool g_cursorRead = false, g_cursorWritten = false;
 float g_writtenFps = 0.0f;
 uint32_t g_framesSinceFlush = 0;
+// A loading screen in the middle of the file (devlog section 19). The loading screen's own frames
+// aren't written: how many there are depends on the disk, so they'd never match. The frame numbers
+// just go on after it, and a "load" line marks where the next map starts.
+bool g_inLoad = false;      // between WriterLoadStart and WriterLoadEnd
+int32_t g_loadSaveSlot = -1;  // the save slot the load read (13 = a quickload), for the load line
+std::string g_loadKey;      // recordings: the first key you pressed during the load (it dismissed it)
 
 void AppendEvent(std::string& line, const Event& e) {
     char text[192];
@@ -299,6 +306,38 @@ void WriteCheckpoint(const game::PlayerSnapshot& p) {
             determinism::RandHash());
 }
 
+// A loading screen starts while the file goes on: the frame that ran before it is complete, and
+// the next number goes to the first frame after the load. g_frame moves on even without a file:
+// a replay counts its frames with it too.
+void WriterLoadStart() {
+    if (g_frameRunning) {
+        FlushFrame();
+        ++g_frame;
+    }
+    g_frameRunning = false;
+    g_inLoad = true;
+    g_loadKey.clear();
+    g_loadSaveSlot = game::ReadMission().saveSlot;
+}
+
+// The loading screen is gone (right after the load's reseed): the "load" line for the frame that
+// starts now. `key` is the key that got the game past "press any key" ("" if unknown).
+void WriterLoadEnd(const std::string& key) {
+    g_inLoad = false;
+    if (!g_file) return;
+    std::string line = "load " + std::to_string(g_frame) + " map=" + game::LevelName() +
+                       " mission=" + std::to_string(game::CurrentMission());
+    uint32_t calls = 0, hash = 0;
+    if (determinism::LastLoadRng(calls, hash)) {
+        char rng[32];
+        snprintf(rng, sizeof(rng), " rng=%u %08X", calls, hash);
+        line += rng;
+    }
+    line += " slot=" + std::to_string(g_loadSaveSlot);
+    if (!key.empty()) line += " key=" + key;
+    fprintf(g_file, "%s\n", line.c_str());
+}
+
 // Flush to disk about once a second, so a crash doesn't lose the recording.
 void MaybeFlushToDisk() {
     if (++g_framesSinceFlush >= 60) {
@@ -352,8 +391,13 @@ void WriteHeader(const SYSTEMTIME& t) {
     } else {
         fprintf(g_file, "save=none\n");  // a map transition: there's no save to load
     }
-    fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d\n", determinism::EffectiveFps(),
-            determinism::FollowCap() ? 1 : 0, determinism::Seed(), determinism::LockstepClock() ? 1 : 0);
+    int randMode = determinism::RandMode();
+    fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d%s\n", determinism::EffectiveFps(),
+            determinism::FollowCap() ? 1 : 0, determinism::Seed(), determinism::LockstepClock() ? 1 : 0,
+            randMode == 3   ? " rand=persite srand=persite threadlag=0"
+            : randMode == 2 ? " rand=persite"
+            : randMode == 1 ? " facerand=1"
+                            : "");
     fprintf(g_file, "settings=%08X\n", InputSettingsHash());
     fprintf(g_file,
             "# Lines: \"<frame> <event> | <event> ...\" are the inputs the game received during that frame:\n"
@@ -366,7 +410,9 @@ void WriteHeader(const SYSTEMTIME& t) {
             "# \"check <frame> pos(3) vel(3) yaw pitch randhash\" = the state at the frame's start.\n"
             "# \"branch=<file> <frame>\" = a take over: the frames before it were replayed from that file.\n"
             "# \"save=<slot> <file> <hash>\" = the save it starts from; <file minus .sav>-<hash>.sav next to\n"
-            "#   this file is a copy of it. save=none: it starts at a map transition.\n");
+            "#   this file is a copy of it. save=none: it starts at a map transition.\n"
+            "# \"load <frame> map=<map> mission=<n> rng=<calls> <hash> slot=<slot> key=<key>\" = a loading screen\n"
+            "#   before that frame (its own frames aren't recorded); key = the key that got past it.\n");
 }
 
 // The final path of the open file: its final name, in the folder it's being written in.
@@ -376,13 +422,16 @@ std::wstring FinalPath() { return g_filePath.substr(0, g_filePath.find_last_of(L
 // from .part). Not kept (a replay's own recording without a take over): deleted.
 // Returns the number of frames it had.
 uint32_t CloseOutput(bool keep, const char* why) {
+    g_inLoad = false;
     if (!g_file) {
         g_isShadow = false;
         g_frameRunning = false;
         g_events.clear();
         return 0;
     }
-    uint32_t frames = g_frameRunning ? g_frame + 1 : 0;
+    // No frame running: either nothing was recorded yet (g_frame is 0), or a loading screen is on
+    // and g_frame is already the number of frames written (see WriterLoadStart).
+    uint32_t frames = g_frameRunning ? g_frame + 1 : g_frame;
     if (keep) fprintf(g_file, "end=%u\n# stopped: %s\n", frames, why);
     fclose(g_file);
     g_file = nullptr;
@@ -450,7 +499,7 @@ void StartRecording() {
 }
 
 void OnFrameRecording() {
-    if (!g_file) return;
+    if (!g_file || g_inLoad) return;  // a loading screen's frames aren't recorded
     if (g_frameRunning) {
         FlushFrame();  // the frame that just ended
         ++g_frame;
@@ -473,6 +522,20 @@ struct Checkpoint {
     uint32_t hash = 0;
 };
 
+// A loading screen in a recording (a "load" line): the frames from `frame` on are after it.
+struct LoadMark {
+    uint32_t frame = 0;
+    std::string map;        // where the recording went on
+    int32_t mission = -1;
+    bool hasRng = false;    // the load's random numbers, as recorded
+    uint32_t rngCalls = 0, rngHash = 0;
+    std::string keyName;    // the key that got past "press any key"
+    int32_t key = -1;       // ...as an FName index, the key a replay sends (-1: none known)
+    // The recording still held that key when the loading screen ended: its first event after
+    // the load is a Released (or a mouse button's Repeat). The replay leaves it held too.
+    bool keyHeld = false;
+};
+
 // A parsed recording. Built on the hotkey thread, then only read (by the game thread), so it
 // needs no lock: it's handed over as a shared_ptr to a const object.
 struct Recording {
@@ -489,12 +552,16 @@ struct Recording {
     uint32_t loadCalls = 0, loadHash = 0;
     float fps = 0.0f;
     uint32_t seed = 0, settings = 0;
+    // How random numbers were handed out (determinism::SetRandMode, devlog section 20), from the
+    // fps= line: srand=persite = 3, rand=persite = 2, facerand=1 = 1, none (older recordings) = 0.
+    int randMode = 0;
     uint32_t frames = 0;
     std::vector<std::vector<Event>> events;  // [frame]
     std::vector<std::pair<uint32_t, std::vector<std::pair<int, short>>>> keys;  // changes, by frame
     std::vector<std::pair<uint32_t, POINT>> cursor;  // changes, by frame
     std::vector<std::pair<uint32_t, float>> fpsChanges;
     std::vector<Checkpoint> checks;  // [frame]
+    std::vector<LoadMark> loads;     // loading screens, by frame
     // Every keyboard key and mouse button with its FName index (virtual key, name), for the held
     // keys at the end of a replay or a take over. Built here because the first name lookup
     // reads the whole name table, too slow for the game thread.
@@ -680,6 +747,36 @@ std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& 
             uint32_t frame = 0;
             float fps = 0.0f;
             if (sscanf_s(line.c_str() + 4, "%u %f", &frame, &fps) == 2) rec->fpsChanges.emplace_back(frame, fps);
+        } else if (line.rfind("load ", 0) == 0) {
+            // "load <frame> map=<map> mission=<n> rng=<calls> <hash> slot=<slot> key=<key>"
+            LoadMark mark;
+            mark.frame = uint32_t(std::strtoul(line.c_str() + 5, &rest, 10));
+            std::vector<std::string> words;
+            for (const char* p = rest; *p;) {
+                while (*p == ' ') ++p;
+                const char* end = p;
+                while (*end && *end != ' ') ++end;
+                if (end > p) words.emplace_back(p, end);
+                p = end;
+            }
+            for (size_t i = 0; i < words.size(); ++i) {
+                const std::string& w = words[i];
+                if (w.rfind("map=", 0) == 0) {
+                    mark.map = w.substr(4);
+                } else if (w.rfind("mission=", 0) == 0) {
+                    mark.mission = int32_t(std::strtol(w.c_str() + 8, nullptr, 10));
+                } else if (w.rfind("rng=", 0) == 0 && i + 1 < words.size()) {
+                    mark.hasRng = true;
+                    mark.rngCalls = uint32_t(std::strtoul(w.c_str() + 4, nullptr, 10));
+                    mark.rngHash = uint32_t(std::strtoul(words[++i].c_str(), nullptr, 16));
+                } else if (w.rfind("key=", 0) == 0) {
+                    mark.keyName = w.substr(4);
+                }
+            }
+            // The key a replay sends to get past "press any key": the recording's, else Enter.
+            if (!mark.keyName.empty()) mark.key = game::FindName(mark.keyName);
+            if (mark.key < 0) mark.key = game::FindName("Enter");
+            rec->loads.push_back(std::move(mark));
         } else if (line.rfind("map=", 0) == 0) {
             rec->map = line.substr(4);
         } else if (line == "save=none") {
@@ -705,6 +802,13 @@ std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& 
         } else if (line.rfind("fps=", 0) == 0) {
             sscanf_s(line.c_str() + 4, "%f", &rec->fps);
             if (const char* seed = std::strstr(line.c_str(), "seed=")) rec->seed = uint32_t(std::strtoul(seed + 5, nullptr, 10));
+            if (std::strstr(line.c_str(), " srand=persite")) {
+                rec->randMode = 3;
+            } else if (std::strstr(line.c_str(), " rand=persite")) {
+                rec->randMode = 2;
+            } else if (std::strstr(line.c_str(), " facerand=1")) {
+                rec->randMode = 1;
+            }
         } else if (line.rfind("settings=", 0) == 0) {
             rec->settings = uint32_t(std::strtoul(line.c_str() + 9, nullptr, 16));
         } else if (line.rfind("end=", 0) == 0) {
@@ -726,6 +830,23 @@ std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& 
     std::stable_sort(rec->keys.begin(), rec->keys.end(), byFrame);
     std::stable_sort(rec->cursor.begin(), rec->cursor.end(), byFrame);
     std::stable_sort(rec->fpsChanges.begin(), rec->fpsChanges.end(), byFrame);
+    std::stable_sort(rec->loads.begin(), rec->loads.end(),
+                     [](const LoadMark& a, const LoadMark& b) { return a.frame < b.frame; });
+    // Was the key that got past the loading screen still held after it? Its Pressed came during
+    // the load (not recorded), so its first event after the load tells.
+    for (size_t i = 0; i < rec->loads.size(); ++i) {
+        LoadMark& mark = rec->loads[i];
+        uint32_t end = i + 1 < rec->loads.size() ? rec->loads[i + 1].frame : rec->frames;
+        bool decided = false;
+        for (uint32_t frame = mark.frame; frame < end && frame < rec->frames && !decided; ++frame) {
+            for (const Event& e : rec->events[frame]) {
+                if (e.kind != 'K' || e.name != mark.key || e.nameNumber != 0 || e.event > 2) continue;
+                mark.keyHeld = e.event != 0;  // Released or Repeat: it was down
+                decided = true;
+                break;
+            }
+        }
+    }
 
     std::string unknown;
     for (int vk = 1; vk < 255; ++vk) {
@@ -800,6 +921,20 @@ int32_t g_rngDriftFrame = -1, g_desyncFrame = -1, g_viewFrame = -1;
 float g_distance = 0.0f, g_maxDistance = 0.0f;  // how far off the player is now / at most
 int32_t g_maxViewDiff = 0;                       // camera yaw or pitch, at most (rotation units)
 
+// Loading screens in the recording (devlog section 19). Game thread only.
+bool g_replayInLoad = false;      // the recording's next loading screen is on now
+bool g_waitingForLoad = false;    // the recording loads a map here, and the game hasn't yet
+size_t g_loadIndex = 0;           // the recording's next load mark
+uint32_t g_loadWaitFrames = 0;    // frames waited for that load so far
+uint32_t g_lastLoadKeyFrame = 0;  // the engine frame "press any key" was last answered on
+bool g_loadKeyDown = false;       // the replay's load key is down (a held-through key, see LoadMark)
+std::vector<Event> g_skippedKeyEvents;  // a loading screen that came early: the skipped frames' keys
+double g_loadRealStart = 0.0;     // real time the loading screen started
+bool g_loadInputOpen = false;     // it took too long: your own keys go through, to get past it
+constexpr uint32_t kLoadWaitFrames = 30;         // how late a load may start before it's a desync
+constexpr uint32_t kLoadKeyEveryFrames = 10;     // how often the replay presses its key during a load
+constexpr double kLoadInputAfterSeconds = 20.0;  // then your keys go through too
+
 // Key events for the next UWindowsClient::Tick: the held-key fixes after a replay ends or is
 // taken over (see ReconcileHeldKeys).
 std::vector<Event> g_inputQueue;
@@ -813,6 +948,7 @@ constexpr uint32_t kDuplicatePressFrames = 5;
 std::atomic<int32_t> g_pendingPauseAt{-1};  // for the armed replay; StartReplay takes it
 int32_t g_pauseAt = -1;                     // game thread: the running replay's target (-1 = none)
 double g_fastForwardStart = 0.0;            // real time the fast-forward started, for the log
+bool g_fastForwardHeld = false;  // game thread: fast-forward is off for the mission stats screen
 std::atomic<bool> g_pauseAtOn{false};       // the panel's checkbox and frame
 std::atomic<int32_t> g_pauseAtFrame{0};
 // The quickload "key" (the FName GBA_QuickLoad) to send at the next UWindowsClient::Tick (-1 = none).
@@ -853,6 +989,7 @@ uint32_t FramesBack(const Recording& rec, uint32_t from, float seconds) {
 void StopFastForward() {
     if (g_pauseAt >= 0 || timectl::FastForward()) timectl::SetFastForward(false);
     g_pauseAt = -1;
+    g_fastForwardHeld = false;
     SetStatus([](ReplayStatus& s) { s.pauseAt = -1; });
 }
 
@@ -950,7 +1087,12 @@ void FinishReplay(const char* why) {
     g_playing.reset();
     g_replayStarted = false;
     g_takeOverRequested = false;
-    SetStatus([&](ReplayStatus& s) { s.finished = true; });
+    g_replayInLoad = g_waitingForLoad = false;
+    g_skippedKeyEvents.clear();
+    SetStatus([&](ReplayStatus& s) {
+        s.finished = true;
+        s.loading = false;
+    });
     determinism::SetFpsOverride(0.0f);
     determinism::SetForcedForInputs(false);
     g_mode = Mode::Idle;
@@ -979,6 +1121,10 @@ void StartReplay() {
     g_rngDriftFrame = g_desyncFrame = g_viewFrame = -1;
     g_distance = g_maxDistance = 0.0f;
     g_maxViewDiff = 0;
+    g_replayInLoad = g_waitingForLoad = g_loadInputOpen = false;
+    g_skippedKeyEvents.clear();
+    g_loadIndex = 0;
+    g_loadWaitFrames = 0;
 
     // Is this the same situation the recording started from? Mismatches are warnings: the
     // checkpoints will show whether it matters.
@@ -1001,6 +1147,10 @@ void StartReplay() {
         warning = "your input settings (binds, sensitivity) changed since the recording";
     } else if (rec.seed != determinism::Seed()) {
         warning = "[Research] Seed differs from the recording's";
+    } else if (rec.randMode < 3) {
+        // Its branches keep that mode too, since their first part was made under it.
+        warning = "an older recording (random numbers mode " + std::to_string(rec.randMode) +
+                  "): it and its branches drift more. A new recording replays best";
     }
     if (!warning.empty()) LOG("Replay warning: %s", warning.c_str());
     // Fast-forward to a frame (a rewind, or the panel's "pause at frame")?
@@ -1032,7 +1182,8 @@ void StartReplay() {
         LOG("Replay: can't write its own recording, so it can't be taken over");
     }
     g_mode = Mode::Replaying;
-    LOG("Replay started: %s (%u frames, map %s)", rec.file.c_str(), rec.frames, rec.map.c_str());
+    LOG("Replay started: %s (%u frames, map %s%s)", rec.file.c_str(), rec.frames, rec.map.c_str(),
+        rec.loads.empty() ? "" : (", " + std::to_string(rec.loads.size()) + " loading screens").c_str());
     overlay::Toast("Replaying");
 }
 
@@ -1124,16 +1275,45 @@ bool TakeOverNow(const Recording& rec, bool atEnd) {
     return true;
 }
 
-void OnFrameReplaying(bool takeOverAsked) {
+void OnFrameReplaying() {
     if (!g_playing) return;
     std::shared_ptr<const Recording> keep = g_playing;  // TakeOverNow and FinishReplay let go of g_playing
     const Recording& rec = *keep;
-    if (g_replayStarted) {
+    if (g_replayInLoad) return;  // a loading screen's frames aren't part of the recording
+    // The mission stats screen is a Flash menu that animates in real time, not by game frames.
+    // Fast-forwarded, the recorded click comes before it takes clicks, and the mission never ends
+    // (measured). So while it's open the replay runs at normal speed.
+    bool statsOpen = game::IsMissionStatsOpen();
+    if (statsOpen && timectl::FastForward()) {
+        timectl::SetFastForward(false);
+        g_fastForwardHeld = true;
+        LOG("Replay: normal speed while the mission stats screen is open");
+    } else if (!statsOpen && g_fastForwardHeld) {
+        g_fastForwardHeld = false;
+        if (g_pauseAt >= 0) timectl::SetFastForward(true);
+    }
+    // The frame about to start. Right after a loading screen g_frame already is that frame
+    // (WriterLoadStart moved it on), and no frame is running.
+    uint32_t next = g_frameRunning ? g_frame + 1 : g_frame;
+    // The recording loads a map before this frame, but the game hasn't started loading: give it
+    // a few frames (nothing is handed over meanwhile), then it's out of sync.
+    if (g_replayStarted && g_loadIndex < rec.loads.size() && rec.loads[g_loadIndex].frame == next) {
+        g_waitingForLoad = true;
+        if (++g_loadWaitFrames <= kLoadWaitFrames) return;
+        LOG("Replay: the recording has a loading screen before frame %u, the game didn't load within %u frames", next,
+            kLoadWaitFrames);
+        FinishReplay(("the recording loads " + rec.loads[g_loadIndex].map + " at frame " + std::to_string(next) +
+                      ", the game didn't")
+                         .c_str());
+        return;
+    }
+    if (g_frameRunning) {
         FlushFrame();  // the replay's own recording: what the frame that just ended got
         ++g_frame;
-    } else {
-        g_replayStarted = true;
     }
+    g_replayStarted = true;
+    // A take over asked for during a loading screen waits for this, the first frame after it.
+    bool takeOverAsked = g_takeOverRequested.exchange(false);
     bool atEnd = g_frame >= rec.frames;
     if (takeOverAsked || (atEnd && g_takeOverAtEnd.load() == 1)) {
         if (TakeOverNow(rec, atEnd && !takeOverAsked)) return;
@@ -1177,6 +1357,92 @@ void OnFrameReplaying(bool takeOverAsked) {
     if (g_pauseAt >= 0 && g_frame >= uint32_t(g_pauseAt)) ReachedPauseAt();
 }
 
+// A loading screen starts during a replay. Where the recording has one before the next frame, the
+// replay goes on through it (and gets past "press any key" by itself, see OnClientTick).
+// Anywhere else the replay is out of sync, and ends.
+void ReplayLoadStart() {
+    std::shared_ptr<const Recording> rec = g_playing;
+    uint32_t next = g_frameRunning ? g_frame + 1 : g_frame;
+    if (rec && g_replayStarted && next >= rec->frames) {  // the recording was stopped on this loading screen
+        FinishReplay("finished");
+        return;
+    }
+    // A map change waits for the next map to finish loading in the background, and that takes as
+    // long as the disk takes, so the loading screen can start a few frames off from the
+    // recording's: later (OnFrameReplaying waits for it), or earlier, which is fine too if the
+    // recording's next loading screen is at most kLoadWaitFrames frames ahead.
+    uint32_t early = 0;
+    if (rec && g_replayStarted && g_loadIndex < rec->loads.size() && rec->loads[g_loadIndex].frame > next &&
+        rec->loads[g_loadIndex].frame - next <= kLoadWaitFrames) {
+        early = rec->loads[g_loadIndex].frame - next;
+    }
+    if (!rec || !g_replayStarted || g_loadIndex >= rec->loads.size() || (rec->loads[g_loadIndex].frame != next && !early)) {
+        FinishReplay("a loading screen started where the recording has none");
+        return;
+    }
+    const LoadMark& mark = rec->loads[g_loadIndex];
+    if (g_loadWaitFrames) LOG("Replay: the loading screen came %u frames later than in the recording", g_loadWaitFrames);
+    g_waitingForLoad = false;
+    g_loadWaitFrames = 0;
+    WriterLoadStart();
+    if (early) {
+        // The frames the game skipped: their key presses and releases still reach it now, so the
+        // keys are down or up after the load as in the recording. Mouse movement and repeats are
+        // dropped. The replay's own file skips those frame numbers, so it stays aligned.
+        g_skippedKeyEvents.clear();
+        for (uint32_t f = next; f < mark.frame; ++f) {
+            for (const Event& e : rec->events[f]) {
+                if (e.kind == 'K' && (e.event == 0 || e.event == 1)) g_skippedKeyEvents.push_back(e);
+            }
+        }
+        g_frame = mark.frame;
+        LOG("Replay: the loading screen came %u frames earlier than in the recording; skipped them (their %zu key "
+            "events go in at the loading screen's first input)", early, g_skippedKeyEvents.size());
+        next = mark.frame;
+    }
+    g_replayInLoad = true;
+    g_loadInputOpen = false;
+    g_loadRealStart = timectl::RealSeconds();
+    g_lastLoadKeyFrame = determinism::FrameCounter();
+    g_loadKeyDown = false;
+    LOG("Replay: loading screen before frame %u (the recording goes on in %s); the replay presses %s to get past it",
+        next, mark.map.c_str(), mark.key >= 0 ? game::NameText(mark.key).c_str() : "nothing (no key known)");
+    std::string map = mark.map;
+    SetStatus([&](ReplayStatus& s) {
+        s.loading = true;
+        s.loadingMap = map;
+    });
+}
+
+// The loading screen is gone: the replay's own file gets its load line, and the next frame is
+// the recording's first one after the load. A different map is a warning; the checkpoints tell
+// whether it matters.
+void ReplayLoadEnd() {
+    std::shared_ptr<const Recording> rec = g_playing;
+    g_replayInLoad = false;
+    if (!rec || g_loadIndex >= rec->loads.size()) return;
+    const LoadMark& mark = rec->loads[g_loadIndex++];
+    WriterLoadEnd(mark.key >= 0 ? game::NameText(mark.key) : std::string());
+    std::string map = game::LevelName();
+    std::string warning;
+    if (!mark.map.empty() && Lower(mark.map) != Lower(map)) {
+        warning = "after the loading screen before frame " + std::to_string(g_frame) + " the recording was in " +
+                  mark.map + ", this is " + map;
+        LOG("Replay warning: %s", warning.c_str());
+    }
+    uint32_t calls = 0, hash = 0;
+    if (mark.hasRng && determinism::LastLoadRng(calls, hash) && (calls != mark.rngCalls || hash != mark.rngHash)) {
+        LOG("Replay: this load's random numbers differ from the recording's (%u calls %08X, recorded %u %08X)", calls,
+            hash, mark.rngCalls, mark.rngHash);
+    }
+    LOG("Replay: past the loading screen in %s, on at frame %u (%.1f s of loading)", map.c_str(), g_frame,
+        timectl::RealSeconds() - g_loadRealStart);
+    SetStatus([&](ReplayStatus& s) {
+        s.loading = false;
+        if (!warning.empty()) s.warning = warning;
+    });
+}
+
 // Arms a replay of `rec` for the next load (hotkey thread). `pauseAt`: fast-forward to that
 // frame and pause there (-1 = play at normal speed). False if something else is going on.
 bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
@@ -1195,6 +1461,14 @@ bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
         return false;
     }
     determinism::SetForcedForInputs(true);
+    // Random numbers are handed out the way they were when it was recorded.
+    determinism::SetRandMode(rec->randMode);
+    if (rec->randMode < 3) {
+        LOG("Replay: an older recording, random numbers handed out as then (%s)",
+            rec->randMode == 2   ? "a sequence per rand() call site; appSRand shared, rendering may lag a frame"
+            : rec->randMode == 1 ? "faces apart, everyone else shares one sequence"
+                                 : "one sequence for everyone");
+    }
     // The load runs at the recording's fps too, like it did when it was recorded.
     determinism::SetFpsOverride(rec->fps > 0.0f ? rec->fps : 0.0f);
     g_stopRequested = false;
@@ -1356,6 +1630,7 @@ void ToggleRecord() {
     if (g_mode.compare_exchange_strong(expected, Mode::ArmedRecord)) {
         // Lock the conditions right away, so the load itself already runs under them.
         determinism::SetForcedForInputs(true);
+        determinism::SetRandMode(3);
         g_stopRequested = false;
         LOG("Recording armed: waiting for a load");
         overlay::Toast("Recording armed: load a save");
@@ -1458,6 +1733,12 @@ void ToggleTakeOverAtEnd() {
     g_takeOverAtEnd = on;
     settings::SetBool(L"Replay", L"TakeOverAtEnd", on == 1);
 }
+bool ThroughLoads() { return g_throughLoads.load() != 0; }  // on until the setting says otherwise
+void ToggleThroughLoads() {
+    int on = ThroughLoads() ? 0 : 1;
+    g_throughLoads = on;
+    settings::SetBool(L"Replay", L"ThroughLoads", on == 1);
+}
 
 std::string LastFile() {
     std::lock_guard lock(g_pathsLock);
@@ -1525,6 +1806,11 @@ void Tick() {
         int on = settings::GetBool(L"Replay", L"TakeOverAtEnd", false) ? 1 : 0;
         int unread = -1;
         g_takeOverAtEnd.compare_exchange_strong(unread, on);
+    }
+    if (g_throughLoads.load() < 0) {
+        int on = settings::GetBool(L"Replay", L"ThroughLoads", true) ? 1 : 0;
+        int unread = -1;
+        g_throughLoads.compare_exchange_strong(unread, on);
     }
     TickRewind();
     TickMissionStart();
@@ -1595,12 +1881,18 @@ void Tick() {
 void OnLoadStart() {
     // The save this load reads, for a recording or replay that starts when it ends.
     if (g_mode == Mode::ArmedRecord || g_mode == Mode::ArmedReplay) NoteLoadStart();
-    // A recording or replay covers one stretch of play: it ends where the next load begins.
+    // A recording goes on through loading screens ([Replay] ThroughLoads), or ends where the load
+    // begins. A replay goes through the loading screens its recording has.
     if (g_mode == Mode::Recording) {
-        FlushFrame();
-        FinishRecording("a loading screen started");
+        if (ThroughLoads()) {
+            WriterLoadStart();
+            LOG("Recording goes on through the loading screen (frame %u will be the first after it)", g_frame);
+        } else {
+            FlushFrame();
+            FinishRecording("a loading screen started");
+        }
     } else if (g_mode == Mode::Replaying) {
-        FinishReplay("a loading screen started");
+        ReplayLoadStart();
     } else if (g_mode == Mode::ArmedReplay && timectl::FastForward()) {
         timectl::SetFastForward(false);  // a rewind's quickload got here; the replay fast-forwards again
     }
@@ -1608,7 +1900,13 @@ void OnLoadStart() {
 
 void OnLoadEnd() {
     if (g_stopRequested) return;  // OnFrame handles it
-    if (g_mode == Mode::ArmedRecord) {
+    if (g_mode == Mode::Recording && g_inLoad) {
+        WriterLoadEnd(g_loadKey);
+        LOG("Recording: past the loading screen in %s, on at frame %u (key %s)", game::LevelName().c_str(), g_frame,
+            g_loadKey.empty() ? "unknown" : g_loadKey.c_str());
+    } else if (g_mode == Mode::Replaying && g_replayInLoad) {
+        ReplayLoadEnd();
+    } else if (g_mode == Mode::ArmedRecord) {
         StartRecording();
     } else if (g_mode == Mode::ArmedReplay) {
         Mode expected = Mode::ArmedReplay;
@@ -1636,7 +1934,7 @@ void OnFrame() {
     switch (g_mode.load()) {
         case Mode::Recording: OnFrameRecording(); break;
         // A take over switches to recording in there, and handles that frame completely.
-        case Mode::Replaying: OnFrameReplaying(g_takeOverRequested.exchange(false)); break;
+        case Mode::Replaying: OnFrameReplaying(); break;
         default: break;
     }
 }
@@ -1673,6 +1971,41 @@ void OnClientTick() {
         }
     }
     if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
+    if (g_replayInLoad) {
+        // The loading screen waits for "press any key", and your keys don't reach the game during
+        // a replay: press the key the recording used (a Pressed and a Released), every few frames
+        // until the loading screen is gone. Not right away: the old map may still be on screen.
+        // If the recording still held it after the load, each try lets go of the previous press
+        // first and ends with the key down; the recording's own Released comes later.
+        const LoadMark& mark = g_playing->loads[g_loadIndex];
+        for (const Event& e : g_skippedKeyEvents) {  // see ReplayLoadStart: a loading screen that came early
+            if (e.event == 0) g_heldKeys.insert({e.name, e.nameNumber});
+            if (e.event == 1) g_heldKeys.erase({e.name, e.nameNumber});
+            input::Inject(e);
+        }
+        g_skippedKeyEvents.clear();
+        uint32_t now = determinism::FrameCounter();
+        if (mark.key >= 0 && now - g_lastLoadKeyFrame >= kLoadKeyEveryFrames) {
+            g_lastLoadKeyFrame = now;
+            Event press{'K', 0, mark.key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0};
+            Event release{'K', 0, mark.key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0};
+            if (g_loadKeyDown) input::Inject(release);
+            input::Inject(press);
+            if (mark.keyHeld) {
+                g_loadKeyDown = true;
+                g_heldKeys.insert({mark.key, 0});  // for the held-key check when the replay ends
+            } else {
+                input::Inject(release);
+            }
+        }
+        if (!g_loadInputOpen && timectl::RealSeconds() - g_loadRealStart > kLoadInputAfterSeconds) {
+            g_loadInputOpen = true;
+            LOG("Replay: still on the loading screen after %.0f s; your own keys go through now", kLoadInputAfterSeconds);
+            overlay::Toast("The loading screen didn't take the replay's key: press a key");
+        }
+        return;
+    }
+    if (g_waitingForLoad) return;  // the recording loads a map here: nothing more to hand over
     if (g_frame >= g_playing->events.size()) return;
     for (const Event& e : g_playing->events[g_frame]) {
         if (e.kind == 'K') {
@@ -1689,13 +2022,20 @@ bool HandleRealEvent(const Event& event) {
     Mode mode = g_mode;
     if (mode == Mode::Idle) return true;
     // While replaying, only the recording speaks: every real event is kept from the game
-    // (TAShonored's own hotkeys still work, they don't go through the game's input).
-    if (mode == Mode::Replaying) return false;
+    // (TAShonored's own hotkeys still work, they don't go through the game's input). Except on a
+    // loading screen the replay can't get past by itself (see OnClientTick).
+    if (mode == Mode::Replaying) return g_replayInLoad && g_loadInputOpen;
     // Input during a load always goes through: with bAlwaysAutoStart=false (the default), the
     // loading screen waits for "press any key" before the level starts, and blocking that key
     // would hang the game. Frame 0 is after that key press, so it isn't part of a recording.
     if (event.kind == 'K' && IsOurKey(event.name)) return false;
     if (mode == Mode::Recording && g_frameRunning) g_events.push_back(event);
+    // A loading screen in the middle of a recording: the key you get past it with is noted (a
+    // replay presses the same one), but not recorded: the loading screen's frames aren't.
+    if (mode == Mode::Recording && g_inLoad && g_loadKey.empty() && event.kind == 'K' && event.event == 0 &&
+        !event.gamepad && !event.controller) {
+        g_loadKey = game::NameText(event.name);
+    }
     return true;
 }
 

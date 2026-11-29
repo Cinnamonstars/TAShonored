@@ -152,7 +152,7 @@ void Edited() {
 void KeyCell(int column, int frame, float width, float height) {
     tasedit::Doc& doc = g_editor.doc;
     bool held = doc.held[size_t(column)][size_t(frame)] != 0;
-    bool before = frame > 0 ? doc.held[size_t(column)][size_t(frame - 1)] != 0 : doc.heldBefore[size_t(column)] != 0;
+    bool before = tasedit::HeldBefore(doc, size_t(column), doc.held[size_t(column)], uint32_t(frame));
     ImVec2 min = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##cell", ImVec2(width, height));
     if (ImGui::IsItemActivated()) {
@@ -261,11 +261,14 @@ void DrawToolbar() {
     ImGui::SameLine();
     if (ImGui::Button("Delete from here")) {
         int before = int(doc.frames.size());
-        tasedit::DeleteFrames(doc, uint32_t(g_editor.selected), uint32_t(g_editor.count));
-        if (int(doc.frames.size()) != before) {
+        if (tasedit::DeleteFrames(doc, uint32_t(g_editor.selected), uint32_t(g_editor.count))) {
             Edited();
             Say("Deleted " + std::to_string(before - int(doc.frames.size())) + " frames from frame " +
                 std::to_string(g_editor.selected));
+        } else {
+            Say("Can't delete those frames: a loading screen is among them (the frames before and after it are "
+                "different maps), or that's every frame",
+                true);
         }
         g_editor.selected = std::min(g_editor.selected, int(doc.frames.size()) - 1);
     }
@@ -296,7 +299,7 @@ void DrawRoll() {
     ImGui::TableSetupColumn("MouseX", ImGuiTableColumnFlags_WidthFixed, font * 4.0f);
     ImGui::TableSetupColumn("MouseY", ImGuiTableColumnFlags_WidthFixed, font * 4.0f);
     ImGui::TableSetupColumn("Other", ImGuiTableColumnFlags_WidthFixed, font * 3.0f);
-    ImGui::TableSetupColumn("Sync", ImGuiTableColumnFlags_WidthFixed, font * 2.2f);
+    ImGui::TableSetupColumn("Sync", ImGuiTableColumnFlags_WidthFixed, font * 4.4f);
     // The header row, by hand so a key column's header can show the key's full name on hover.
     ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
     for (int i = 0; i < 6 + columns; ++i) {
@@ -351,6 +354,13 @@ void DrawRoll() {
             // A checkpoint the replay compares against (the ones after an edit are dropped).
             ImGui::TableSetColumnIndex(5 + columns);
             const tasedit::Frame& frame = doc.frames[size_t(row)];
+            if (frame.load) {  // a loading screen came before this frame: a new map starts here
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(kWarn, "load");
+                ImGui::SetItemTooltip("A loading screen before this frame, into %s",
+                                      tasedit::LoadsInto(doc, uint32_t(row)).c_str());
+                ImGui::SameLine();
+            }
             if (frame.check && (doc.firstEdited < 0 || row < doc.firstEdited)) {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(kGood, "check");
