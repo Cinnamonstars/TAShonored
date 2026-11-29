@@ -1217,5 +1217,8 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   `StatePlayerMasterInScriptedChoice` then (offsets from the class dump; the log line
   "normal speed during a conversation" will confirm them).
 - Fast-forward ran at 280-375 frames per second.
-
-**Still to check:** a fast-forwarded replay through Samuel's conversation and the mission end.
+- **Checked in-game (2026-11-29):** a 7250-frame recording in L_Ovrsr_Back_P with Samuel's
+  conversation, fast-forwarded to its last frame. It ran fast for 2231 frames, dropped to normal
+  speed when the conversation started (so the offsets are right), went fast again 16 s later when
+  it ended, and paused at the end with no desync, random numbers included. That recording didn't
+  reach the stats screen, so the mission end itself is still to check.
