@@ -1228,6 +1228,16 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   fast-forwarded (4 frames in 14 ms instead of 1.6 s). This time that didn't matter. The full
   Campbell recordings use the same bind before Samuel's last conversation; if the mission end
   still fails fast-forwarded, low-fps frames should also run at normal speed (they cost little).
+- **The mission end, checked in-game (2026-11-30):** the whole 32,196-frame Campbell recording
+  (rec-20261129-020123-from22021), fast-forwarded to frame 32024. It went through all three
+  loading screens by itself. It ran at normal speed for each conversation and the stats screen
+  (also at Samuel, where this time the dialog-skip frames were mostly already at normal speed). It
+  took the mission-ending choice and paused in the pub, 122 s for the whole mission. The player
+  stayed in sync to the last frame. The random numbers drifted from frame 12751, and the load into
+  L_Ovrsr_P made 475 calls instead of 476. The two later loads matched the recording exactly.
+- The Steam hooks (section 21) also showed the game reading DisQuickSave.sav by itself eight times
+  during that mission, with no quicksave or quickload key in the recording. Three came 1-2 s after
+  a map transition, so probably after each autosave. A save read alone doesn't mean a load.
 
 ## 21. Loading the save kept with a recording
 
