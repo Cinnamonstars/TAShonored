@@ -1203,10 +1203,19 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   numbers any more. What still matters is whatever made those calls come later.
 - Some of the recordings were made at 50% speed (the trace header says so). Then everything that
   runs on real time (sound, menus, loading in the background) saw a different pace than at 100%.
-- A fast-forwarded replay was in sync to the end of the mission, and then stopped at the stats
-  screen: the recorded click came before the screen took clicks. The stats screen is a Flash menu
-  that animates in real time. **Now a replay runs at normal speed while the stats screen is
-  open**, and fast-forwards again after it.
+- A fast-forwarded replay was in sync to the end of the mission, but the mission never ended:
+  the replay stopped waiting for the pub's loading screen. It wasn't the stats screen, which never
+  opened (the recording's log has "Mission stats screen opened", the replay's doesn't). It was
+  Samuel's conversation: the choice that ends the mission didn't happen. The likely reason is
+  sound again. A conversation waits for each voice line to finish, and sound plays in real time,
+  so fast-forwarded the choices come up frames later than when you recorded, and the recorded
+  click arrives before they're there.
+- **Now a replay runs at normal speed during conversations** (and the stats screen, a Flash menu
+  that animates in real time), and fast-forwards again after. A conversation is found from the
+  player's state machine: DishonoredPlayerPawn.m_pPlayerMasterFSM (+0xA24) ->
+  m_pCurrentStateID (+0x84), the current state's class, which is `StatePlayerMasterInDialog` or
+  `StatePlayerMasterInScriptedChoice` then (offsets from the class dump; the log line
+  "normal speed during a conversation" will confirm them).
 - Fast-forward ran at 280-375 frames per second.
 
-**Still to check:** a mission end in a fast-forwarded replay.
+**Still to check:** a fast-forwarded replay through Samuel's conversation and the mission end.

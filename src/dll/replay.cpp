@@ -948,7 +948,7 @@ constexpr uint32_t kDuplicatePressFrames = 5;
 std::atomic<int32_t> g_pendingPauseAt{-1};  // for the armed replay; StartReplay takes it
 int32_t g_pauseAt = -1;                     // game thread: the running replay's target (-1 = none)
 double g_fastForwardStart = 0.0;            // real time the fast-forward started, for the log
-bool g_fastForwardHeld = false;  // game thread: fast-forward is off for the mission stats screen
+bool g_fastForwardHeld = false;  // game thread: fast-forward is off for a conversation or the stats screen
 std::atomic<bool> g_pauseAtOn{false};       // the panel's checkbox and frame
 std::atomic<int32_t> g_pauseAtFrame{0};
 // The quickload "key" (the FName GBA_QuickLoad) to send at the next UWindowsClient::Tick (-1 = none).
@@ -1280,15 +1280,18 @@ void OnFrameReplaying() {
     std::shared_ptr<const Recording> keep = g_playing;  // TakeOverNow and FinishReplay let go of g_playing
     const Recording& rec = *keep;
     if (g_replayInLoad) return;  // a loading screen's frames aren't part of the recording
-    // The mission stats screen is a Flash menu that animates in real time, not by game frames.
-    // Fast-forwarded, the recorded click comes before it takes clicks, and the mission never ends
-    // (measured). So while it's open the replay runs at normal speed.
-    bool statsOpen = game::IsMissionStatsOpen();
-    if (statsOpen && timectl::FastForward()) {
+    // Measured: in a fast-forwarded replay, the choice that ends the mission in Samuel's
+    // conversation never happened, with the player in sync. The likely reason: a conversation
+    // waits for each voice line to finish, and sound plays in real time, not by game frames, so
+    // fast-forwarded the choices come up later and the recorded click arrives before them. The
+    // mission stats screen is a Flash menu that animates in real time too. So during both the
+    // replay runs at normal speed.
+    bool realTime = game::PlayerInConversation() || game::IsMissionStatsOpen();
+    if (realTime && timectl::FastForward()) {
         timectl::SetFastForward(false);
         g_fastForwardHeld = true;
-        LOG("Replay: normal speed while the mission stats screen is open");
-    } else if (!statsOpen && g_fastForwardHeld) {
+        LOG("Replay: normal speed during a conversation or the mission stats screen");
+    } else if (!realTime && g_fastForwardHeld) {
         g_fastForwardHeld = false;
         if (g_pauseAt >= 0) timectl::SetFastForward(true);
     }

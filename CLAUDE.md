@@ -167,9 +167,10 @@ live in `CLAUDE.local.md` (not committed).
   file's mode. Measured with mode 3: appSRand's state matches across runs, normal speed vs
   fast-forward matched to frame 14623, and recording vs replay differ only by calls shifting in
   time (0xC921E0, 0xC95266, 0xC9D283 by 12-125 frames). 0xC921E0 is NOT UnrealScript's FRand:
-  it's in 0xC92040, a 5-argument C++ function called from 0xC954E0. Real-time UI: replays drop
-  fast-forward while `game::IsMissionStatsOpen()` (the Flash stats screen animates in real time;
-  a fast-forwarded click came too early). Per-frame traces (with 3-level rand caller stacks;
+  it's in 0xC92040, a 5-argument C++ function called from 0xC954E0. Real time: replays drop
+  fast-forward while `game::PlayerInConversation()` (pawn +0xA24 m_pPlayerMasterFSM -> +0x84
+  state class StatePlayerMasterInDialog / InScriptedChoice; voice lines play in real time, and a
+  fast-forwarded replay lost Samuel's mission-ending choice) or the stats screen is open. Per-frame traces (with 3-level rand caller stacks;
   appSRand callers marked S) go to
   `traces\` after each reseed, only with [Research] WriteTraces=1 (off by default; replays only
   need the rand hash, which is kept either way). Remove or compile out the trace code before a

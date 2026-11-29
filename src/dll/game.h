@@ -106,6 +106,7 @@ std::string LevelName();      // e.g. "L_PrsnSewer_P"; empty if unknown
 bool IsLoading();             // loading screen showing (the flag LiveSplit's load remover uses)
 bool IsPauseMenuOpen();       // the Esc menu is open (the game is paused)
 bool IsMissionStatsOpen();    // the mission complete stats screen is showing
+bool PlayerInConversation();  // the player is in a conversation or a scripted choice
 std::string NameText(int32_t index);  // an FName's text, e.g. "SpaceBar"; empty if invalid
 int32_t FindName(const std::string& text);  // the reverse: the FName index for a text; -1 if none
                                             // (the first call reads the whole name table: slow)

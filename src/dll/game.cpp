@@ -270,6 +270,17 @@ bool IsMissionStatsOpen() {
     return MovieIsOpen(p);
 }
 
+bool PlayerInConversation() {
+    if (!g_offsets) return false;
+    // The player's actions are an Arkane state machine: DishonoredPlayerPawn.m_pPlayerMasterFSM
+    // (+0xA24) -> DishonoredNativeStateMachine.m_pCurrentStateID (+0x84), the current state's
+    // class. In a conversation (or a scripted choice) that's one of the two below.
+    uintptr_t pawn = ReadPtr(g_base + g_offsets->playerPtr);
+    uintptr_t fsm = pawn ? ReadPtr(pawn + 0xA24) : 0;
+    std::string state = fsm ? ObjectName(ReadPtr(fsm + 0x84)) : std::string();
+    return state == "StatePlayerMasterInDialog" || state == "StatePlayerMasterInScriptedChoice";
+}
+
 PlayerSnapshot ReadPlayer() {
     PlayerSnapshot s;
     if (!g_offsets) return s;
