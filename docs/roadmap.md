@@ -121,10 +121,10 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 
 ## Open checks and research leads
 
-- **Save-file reads** (`savefiles.cpp`): the CreateFile hooks never see the game read or write
-  `Dis*.sav`, because the game goes through Steam (devlog section 21). The attempt logic still
-  falls back to the start-position check. The Steam hooks now see the reads; with FileWrite
-  (vtable slot 0) hooked too, the attempt logic could use the real save events.
+- **Save-file reads** (`savefiles.cpp`): answered. The game goes through Steam (devlog section 21),
+  and the Steam hooks (FileWrite and FileRead) now give the trail's attempt logic the real save
+  events (checked in-game 2026-11-30: a quicksave/quickload trick keeps the attempt, a mission
+  start begins a new one).
 - **`m_OriginalActorLocation`** (blink): when the game sets it. The trail logs its distance from
   the measured blink start.
 - **Fade flag:** at 100% fade the game sets `World+0x184` after two timer checks. Its meaning is

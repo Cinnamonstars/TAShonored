@@ -67,8 +67,11 @@ live in `CLAUDE.local.md` (not committed).
   - Measured in-game: a map transition keeps the same pawn, while loading a save creates a new
     one. So a pawn change is a "load", decided by `LoadIsReset`. A save read that was written
     during this attempt at most 8 s earlier means the attempt continues (a trick); anything else
-    means a new attempt. With no save read seen, fall back to the position being back at the
-    attempt start.
+    means a new attempt. The read counts if it came at most 20 s before the loading screen
+    appeared (the screen then waits for a key). The reads and writes come from the Steam hooks
+    (savefiles); until 2026-11-30 none were seen, so the trail always fell back to the next rule,
+    which let an attempt run on into another mission's start save. With no save read seen, fall
+    back to the position being back at the attempt start.
   - Mission end: the stats screen opening (LiveSplit's split moment) freezes run time and sets
     `finishTime`. The attempt is closed when the next load starts, or on a pawn change if the
     loading screen was missed.
@@ -100,9 +103,12 @@ live in `CLAUDE.local.md` (not committed).
   file's size and SHA). The game's reads never show up there: it goes through Steam's
   ISteamRemoteStorage (v006; pointer at exe 0x13C910C), and Steam opens the files (devlog
   section 21). Its save reader (0x459DBC) calls vtable slots 6 FileExists, 8 GetFileSize, 1 FileRead
-  (the writer 0x45A30A: slot 0 FileWrite). Those three are hooked (thiscall = `__fastcall` with an
-  unused edx): they log every `Dis*.sav` read, and `Serve(slot, bytes)` answers one slot's reads
-  from memory until `StopServing` (ReadSlot returns the served bytes too). Nothing on disk changes.
+  (the writer 0x45A30A: slot 0 FileWrite). All four are hooked (thiscall = `__fastcall` with an
+  unused edx): every `Dis*.sav` read and write is logged and queued for the trail (`TakeEvents`),
+  and `Serve(slot, bytes)` answers one slot's reads from memory until `StopServing` (ReadSlot
+  returns the served bytes too). Nothing on disk changes. Measured: the game also reads
+  DisQuickSave.sav by itself (probably after each autosave), and the main menu's Load list and a
+  quicksave read all ~40 saves; so a read alone isn't a load.
 - Clock hooks use a seqlock: readers never write shared memory. Until the first speed change
   they pass straight through to the real functions.
 - `src/dll/practice.cpp`: position save/load via game::CaptureState/RestoreState (same map only).

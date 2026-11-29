@@ -12,8 +12,8 @@
 // functions every file open goes through, and note any "Dis*.sav" file (OPTIONS.sav
 // excluded). Measured: the game's own reads never come through there, because the game
 // goes through Steam's cloud storage interface and Steam opens the file (devlog section 21).
-// So the Steam calls are hooked too: they log the game's save reads, and let a replay hand
-// the game a recording's own copy of its save (Serve).
+// So the Steam calls are hooked too: the game's save reads and writes go to the log and to
+// the trail (TakeEvents), and a replay can hand the game a recording's own copy of its save (Serve).
 namespace tas::savefiles {
 
 bool Install();

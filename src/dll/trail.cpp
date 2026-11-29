@@ -131,7 +131,7 @@ constexpr float kTeleportDistance = 600.0f;     // a jump this big between sampl
 constexpr float kDrawDistance = 8000.0f;        // only draw trail within 80 m of the camera
 constexpr float kResetRadius = 150.0f;          // fallback: a load back to the attempt start = reset
 constexpr float kSameStartRadius = 200.0f;      // runs starting within 2 m of each other start "the same way"
-constexpr double kSaveReadWindow = 20.0;        // a save read this recently (real s) belongs to the load
+constexpr double kSaveReadWindow = 20.0;        // a save read this soon before the loading screen (real s) belongs to the load
 constexpr double kTrickWindow = 8.0;            // loading a save this soon after making it = part of the run
 constexpr float kBlinkStartRing = 12.0f;        // ring radius where a blink started
 constexpr float kBlinkEndRing = 24.0f;          // ring radius where it put you
@@ -183,6 +183,7 @@ bool g_statsWasOpen = false;  // mission stats screen, last frame
 std::map<std::string, double> g_savesWrittenThisAttempt;  // file -> run time when written
 std::string g_lastSaveRead;
 double g_lastSaveReadAt = -1e9;  // real seconds
+double g_loadScreenAt = -1e9;    // real seconds when the last loading screen appeared
 bool g_pendingLoadDecision = false;
 
 // Blink detection: checked every frame, because a blink lasts only a few frames.
@@ -497,7 +498,11 @@ void StartAttempt(const char* reason) {
 
 // A save was loaded (new player object). Part of the run, or a reset?
 bool LoadIsReset(const game::PlayerSnapshot& p, const std::string& map) {
-    if (timectl::RealSeconds() - g_lastSaveReadAt < kSaveReadWindow && !g_lastSaveRead.empty()) {
+    // The game reads the save just before its loading screen (through Steam, devlog section 21),
+    // and the loading screen then waits for a key as long as you like. So the read's age is taken
+    // at the loading screen, or now if the read came after it (or the screen was missed).
+    double readAge = (g_loadScreenAt > g_lastSaveReadAt ? g_loadScreenAt : timectl::RealSeconds()) - g_lastSaveReadAt;
+    if (readAge < kSaveReadWindow && !g_lastSaveRead.empty()) {
         auto it = g_savesWrittenThisAttempt.find(g_lastSaveRead);
         if (it == g_savesWrittenThisAttempt.end()) {
             LOG("Load of %s: older than this attempt -> new attempt", g_lastSaveRead.c_str());
@@ -795,6 +800,9 @@ void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens
     }
     if (screens.loading && g_current.Completed()) StartAttempt("mission complete");
 
+    static bool wasLoading = false;
+    if (screens.loading && !wasLoading) g_loadScreenAt = timectl::RealSeconds();
+    wasLoading = screens.loading;
     if (!p.valid || screens.loading) {
         BreakTrail();
         return;

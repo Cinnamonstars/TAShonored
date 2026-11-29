@@ -1309,3 +1309,24 @@ CreateFile hooks skip, like ReadSlot.
 
 **Still to check:** a slot the account doesn't have at all (someone else's manual save).
 FileExists answers yes for the served file, but the game might check its list of saves first.
+
+**The trail gets the save events (2026-11-30).** The trail's attempt logic was built
+for save events: a load of a save written in this attempt up to 8 s earlier is a trick (quicksave,
+quickload), and anything else starts a new attempt. It never got any, because they came from the
+CreateFile hooks. So it always used its fallback ("did the load put you back at the attempt's
+start?"). Loading Campbell's mission start from the tower in the first mission isn't the attempt's
+start, so that attempt ran on through Campbell. At the mission end it was saved as a best run
+under the first mission ("920 s, NEW BEST"). Two more best-run ghosts had the same cause and were
+deleted.
+
+Now the Steam hooks also catch `FileWrite` (slot 0), and both reads and writes go to the trail.
+One more change: a read counted only if it came at most 20 s before the trail decided. The
+decision comes after the loading screen, which waits for a key as long as you like, so a slow key
+press made the read too old. Now the 20 s count until the loading screen appears.
+
+**Checked in-game (2026-11-30):**
+- Quickloading a quicksave from before the attempt started a new attempt each time.
+- A quicksave (`Save written through Steam: DisQuickSave.sav`, followed by the read of every save)
+  and a quickload 3.2 s later kept the attempt ("part of the run -> attempt continues").
+- Loading Campbell's mission start started a new attempt ("Load of DisMission1.sav: older than
+  this attempt").

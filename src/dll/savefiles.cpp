@@ -44,6 +44,12 @@ std::string SaveName(const Char* path) {
     return result;
 }
 
+// Hands a save event to the trail (TakeEvents). Any thread.
+void PushEvent(const std::string& file, bool write) {
+    std::lock_guard lock(g_lock);
+    if (g_pending.size() < 256) g_pending.push_back({file, write});
+}
+
 template <class Char>
 void Note(const Char* path, DWORD access, DWORD disposition) {
     if (!path || t_ourOwnAccess) return;
@@ -52,8 +58,7 @@ void Note(const Char* path, DWORD access, DWORD disposition) {
     bool write = (access & (GENERIC_WRITE | FILE_WRITE_DATA)) != 0 || disposition == CREATE_ALWAYS ||
                  disposition == CREATE_NEW || disposition == TRUNCATE_EXISTING;
     LOG("Save file %s: %s", write ? "write" : "read", file.c_str());
-    std::lock_guard lock(g_lock);
-    if (g_pending.size() < 256) g_pending.push_back({file, write});
+    PushEvent(file, write);
 }
 
 HANDLE WINAPI HookedCreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
@@ -77,16 +82,20 @@ HANDLE WINAPI HookedCreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURI
 //   slot 6 FileExists(name) -> bool
 //   slot 8 GetFileSize(name) -> size in bytes
 //   slot 1 FileRead(name, buffer, size) -> bytes read
-// (The save writer at 0x45A30A calls slot 0, FileWrite.) They're C++ methods, called "thiscall":
+// and the save writer (0x45A30A) calls slot 0, FileWrite(name, data, size) -> bool. All four are
+// hooked: reads and writes go to the trail as save events, and a served save answers the reads.
+// They're C++ methods, called "thiscall":
 // the object comes in register ecx, the arguments on the stack. A __fastcall function takes its
 // first two arguments in ecx and edx and the rest on the stack, so a __fastcall hook with an
 // unused second argument (edx) matches a thiscall method.
 constexpr uintptr_t kRemoteStorageGlobal = 0x13C910C;  // 1.2
-constexpr int kVtFileRead = 1, kVtFileExists = 6, kVtGetFileSize = 8;
+constexpr int kVtFileWrite = 0, kVtFileRead = 1, kVtFileExists = 6, kVtGetFileSize = 8;
 
+using FileWriteFn = bool(__fastcall*)(void* self, void* unusedEdx, const char* name, const void* data, int32_t size);
 using FileReadFn = int32_t(__fastcall*)(void* self, void* unusedEdx, const char* name, void* data, int32_t size);
 using FileExistsFn = bool(__fastcall*)(void* self, void* unusedEdx, const char* name);
 using GetFileSizeFn = int32_t(__fastcall*)(void* self, void* unusedEdx, const char* name);
+FileWriteFn g_origFileWrite = nullptr;
 FileReadFn g_origFileRead = nullptr;
 FileExistsFn g_origFileExists = nullptr;
 GetFileSizeFn g_origGetFileSize = nullptr;
@@ -135,28 +144,37 @@ int32_t __fastcall HookedGetFileSize(void* self, void* unusedEdx, const char* na
 }
 
 int32_t __fastcall HookedFileRead(void* self, void* unusedEdx, const char* name, void* data, int32_t size) {
+    std::string save = name ? SaveName(name) : std::string();  // "" if it isn't a Dis*.sav
+    int32_t n = 0;
+    bool served = false;
     {
         std::lock_guard lock(g_serveLock);
         if (IsServed(name)) {
-            int32_t n = std::clamp(size, 0, int32_t(g_served.size()));
+            n = std::clamp(size, 0, int32_t(g_served.size()));
             if (n > 0) std::memcpy(data, g_served.data(), size_t(n));
-            NoteGameRead(SaveName(name));
+            served = true;
             LOG("Save read through Steam: %s, %d bytes served from %s", name, n, g_servedFrom.c_str());
-            return n;
         }
+        if (!save.empty()) NoteGameRead(save);
     }
-    int32_t n = g_origFileRead(self, unusedEdx, name, data, size);
-    if (std::string save = name ? SaveName(name) : std::string(); !save.empty()) {
-        {
-            std::lock_guard lock(g_serveLock);
-            NoteGameRead(save);
-        }
-        LOG("Save read through Steam: %s, %d bytes", name, n);
+    if (!served) {
+        n = g_origFileRead(self, unusedEdx, name, data, size);
+        if (!save.empty()) LOG("Save read through Steam: %s, %d bytes", name, n);
     }
+    if (!save.empty()) PushEvent(save, false);
     return n;
 }
 
-// Creates the three hooks (enabled in Install). False if the game has no Steam storage interface.
+bool __fastcall HookedFileWrite(void* self, void* unusedEdx, const char* name, const void* data, int32_t size) {
+    bool ok = g_origFileWrite(self, unusedEdx, name, data, size);
+    if (std::string save = name ? SaveName(name) : std::string(); !save.empty()) {
+        LOG("Save written through Steam: %s, %d bytes%s", name, size, ok ? "" : " (failed)");
+        if (ok) PushEvent(save, true);
+    }
+    return ok;
+}
+
+// Creates the four hooks (enabled in Install). False if the game has no Steam storage interface.
 bool CreateSteamHooks() {
     if (game::GetVersion() != game::Version::V12) return false;
     uintptr_t storage = 0, vtable = 0;
@@ -166,14 +184,17 @@ bool CreateSteamHooks() {
         LOG("Steam save hooks: the game has no Steam storage interface");
         return false;
     }
-    bool ok = MH_CreateHook(functions[kVtFileRead], reinterpret_cast<void*>(&HookedFileRead),
+    bool ok = MH_CreateHook(functions[kVtFileWrite], reinterpret_cast<void*>(&HookedFileWrite),
+                            reinterpret_cast<void**>(&g_origFileWrite)) == MH_OK &&
+              MH_CreateHook(functions[kVtFileRead], reinterpret_cast<void*>(&HookedFileRead),
                             reinterpret_cast<void**>(&g_origFileRead)) == MH_OK &&
               MH_CreateHook(functions[kVtFileExists], reinterpret_cast<void*>(&HookedFileExists),
                             reinterpret_cast<void**>(&g_origFileExists)) == MH_OK &&
               MH_CreateHook(functions[kVtGetFileSize], reinterpret_cast<void*>(&HookedGetFileSize),
                             reinterpret_cast<void**>(&g_origGetFileSize)) == MH_OK;
-    LOG("Steam save hooks %s: FileRead %p, FileExists %p, GetFileSize %p", ok ? "created" : "failed",
-        functions[kVtFileRead], functions[kVtFileExists], functions[kVtGetFileSize]);
+    LOG("Steam save hooks %s: FileWrite %p, FileRead %p, FileExists %p, GetFileSize %p",
+        ok ? "created" : "failed", functions[kVtFileWrite], functions[kVtFileRead], functions[kVtFileExists],
+        functions[kVtGetFileSize]);
     return ok;
 }
 
