@@ -1228,3 +1228,72 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   fast-forwarded (4 frames in 14 ms instead of 1.6 s). This time that didn't matter. The full
   Campbell recordings use the same bind before Samuel's last conversation; if the mission end
   still fails fast-forwarded, low-fps frames should also run at normal speed (they cost little).
+
+## 21. Loading the save kept with a recording
+
+A recording replays only from the exact save it was made from (section 13). Its copy of that save
+was kept next to it, but nothing used the copy yet: after an F5 overwrote the quicksave, or for a
+recording from someone else, the replay could only say "the save has changed".
+
+**How the game reads its saves.** The plan was to copy the save into one of the slots in Steam's
+save folder. Two findings changed that:
+- The folder has a manifest next to it, `remotecache.vdf`, with each save's size and SHA hash.
+  Steam keeps the folder in sync with the cloud and checks the files against it.
+- The exe imports `SteamRemoteStorage` from `steam_api.dll` (interface version 006) and stores the
+  object it returns in a global (0x13C910C). That's why section 13's CreateFile hook never saw
+  the game read a save: the game asks Steam for the file, and the Steam client opens it.
+
+The game's save reader (0x459DBC) calls three of the interface's functions. A C++ object's
+functions are called through its table of function pointers (the vtable), so each call names its
+place in the table: slot 6 `FileExists(name)`, slot 8 `GetFileSize(name)`, then slot 1
+`FileRead(name, buffer, size)`. The save writer (0x45A30A) calls slot 0, `FileWrite`. This order
+matches the Steamworks SDK of that time.
+
+**Serving the copy instead.** TAShonored hooks those three functions. When a replay is about to
+load a slot that holds another save now, and the copy next to the recording has the recorded hash,
+the hooks answer the game's reads of that one file from the copy in memory. The game sees the
+recording's save, while the slot's file, Steam's manifest and the cloud never change. It ends when
+the load ends, or when the armed replay is cancelled. There's no slot to choose and nothing to
+put back.
+
+Each `Dis*.sav` read through Steam is now logged ("Save read through Steam"). That also answers an
+open check from the roadmap: the trail's attempt logic never saw save reads, so it always fell back
+to the start-position check.
+
+A C++ method is called "thiscall" on 32-bit Windows: the object comes in register ecx, the
+arguments on the stack. MinHook needs a plain function with the same calling convention. A
+`__fastcall` function takes its first two arguments in ecx and edx, so `__fastcall (self, unused
+edx, ...)` lines up with a thiscall method.
+
+**First test (2026-11-30): it didn't load the right save, for an older reason.** The hooks saw
+every read: a quickload reads `DisQuickSave.sav` 0.15 s before the loading screen, and opening the
+Load menu reads all 40 saves at once (for the list). But the test recordings said `save=none`,
+"started at a map transition", so the replay had no save to load or serve. So did all 33
+recordings made so far. Section 13 told a save load from a map transition by a new player object
+after the load. That never worked: the new pawn probably lands at the old one's address, since
+the old one is freed just before. The trail's attempt logic, which compares the pawn across the
+whole loading screen, does see the change.
+
+Now a load counts as a save load if that slot's file is the last save the game read through Steam,
+during the load or up to 10 s before it. Only the last read counts, because of the Load menu's
+list. Older recordings keep `save=none`, so they still can't load their save by themselves.
+
+**Second test: the recording got `save=13` and its copy, but the replay didn't load anything.**
+The owner had clicked Replay with the Esc menu open (the panel is clickable there). The menu takes
+every key event, so the injected GBA_QuickLoad never reached the key bindings: the game didn't even
+read the save. Now the load waits until the menu is closed, and is dropped if the replay is
+cancelled first. The log says when it's really sent.
+
+**Third test: it works (2026-11-30).** The owner quicksaved, recorded from a quickload,
+quicksaved somewhere else, and replayed it from the Esc menu. The load waited for the menu to
+close, the game read 167,444 bytes served from `DisQuickSave-4D8998ED3E0B36AF.sav`, the serving
+ended with the load, and the replay was in sync to its last frame (2035). The quickload after
+that read the owner's own new quicksave (167,691 bytes): the file had never changed.
+
+The log also showed that the trail's attempt logic took TAShonored's own read of the copy for
+the game loading a save ("Load of DisQuickSave-….sav: older than this attempt"), and writing the
+copy for the game saving. Both now go through `savefiles::ReadOwnFile` / `WriteOwnFile`, which the
+CreateFile hooks skip, like ReadSlot.
+
+**Still to check:** a slot the account doesn't have at all (someone else's manual save).
+FileExists answers yes for the served file, but the game might check its list of saves first.

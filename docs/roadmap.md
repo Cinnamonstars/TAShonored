@@ -52,10 +52,11 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
      - keep recording across the load (it's already reseeded at its start and end);
      - record and inject the loading screen's "press any key";
      - number frames across loads, with a `map=` line per stretch.
-5. **Install a recording's bundled save.**
-   - Copy `<file>-<hash>.sav` (next to the recording) into a dedicated manual slot in the Steam
-     Cloud save folder (`savefiles::Folder()`), so other people's recordings replay.
-   - Decide first which slot it may overwrite, and check Steam Cloud's behavior.
+5. **Install a recording's bundled save.** Done 2026-11-30 (devlog section 21); a slot the
+   account doesn't have is untested.
+   - Not copied into a slot after all. The game reads saves through Steam's cloud storage, so
+     TAShonored answers those reads with `<file>-<hash>.sav` (next to the recording) for that one
+     load. No slot is overwritten, and Steam Cloud never sees it.
 6. **Sequence-break research,** after the tool work.
    - Leads:
      - the fade flag World+0x184 (section 5);
@@ -120,8 +121,10 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 
 ## Open checks and research leads
 
-- **Save-file reads** (`savefiles.cpp`): do the CreateFile hooks see the game read `Dis*.sav`
-  from the Steam Cloud folder? If not, the attempt logic falls back to the start-position check.
+- **Save-file reads** (`savefiles.cpp`): the CreateFile hooks never see the game read or write
+  `Dis*.sav`, because the game goes through Steam (devlog section 21). The attempt logic still
+  falls back to the start-position check. The Steam hooks now see the reads; with FileWrite
+  (vtable slot 0) hooked too, the attempt logic could use the real save events.
 - **`m_OriginalActorLocation`** (blink): when the game sets it. The trail logs its distance from
   the measured blink start.
 - **Fade flag:** at 100% fade the game sets `World+0x184` after two timer checks. Its meaning is

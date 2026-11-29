@@ -96,8 +96,13 @@ live in `CLAUDE.local.md` (not committed).
     finished attempt, else the current one.
   - The hotkey thread only sets atomic request flags.
 - `src/dll/savefiles.cpp`: CreateFileW/A hooks that note `Dis*.sav` reads and writes. Saves live in
-  Steam Cloud's folder (`userdata\<id>\205100\remote\`) and are accessed in-process; whether
-  reads show up is still unverified.
+  Steam Cloud's folder (`userdata\<id>\205100\remote\`, Steam's manifest `remotecache.vdf` has each
+  file's size and SHA). The game's reads never show up there: it goes through Steam's
+  ISteamRemoteStorage (v006; pointer at exe 0x13C910C), and Steam opens the files (devlog
+  section 21). Its save reader (0x459DBC) calls vtable slots 6 FileExists, 8 GetFileSize, 1 FileRead
+  (the writer 0x45A30A: slot 0 FileWrite). Those three are hooked (thiscall = `__fastcall` with an
+  unused edx): they log every `Dis*.sav` read, and `Serve(slot, bytes)` answers one slot's reads
+  from memory until `StopServing` (ReadSlot returns the served bytes too). Nothing on disk changes.
 - Clock hooks use a seqlock: readers never write shared memory. Until the first speed change
   they pass straight through to the real functions.
 - `src/dll/practice.cpp`: position save/load via game::CaptureState/RestoreState (same map only).
@@ -219,11 +224,15 @@ live in `CLAUDE.local.md` (not committed).
   - TAShonored's own hotkeys never reach the game while armed or recording.
   - **Start save** (devlog section 13): while armed, `OnLoadStart` reads m_SavegameSlot (the slot
     being loaded) and that file (`savefiles::ReadSlot`, from Steam's userdata\<account>\205100\remote,
-    found via the registry; our own reads don't count as the game's). At frame 0 a new pawn means it
-    was a save load; the header gets `save=<slot> <file> <hash>` (FNV-1a 64) or `save=none` (a map
+    found via the registry; our own reads don't count as the game's). At frame 0 it was a save load
+    if that slot's file is the last save the game read through Steam, during the load or 10 s before
+    (`savefiles::GameReadSlot`; the old "new pawn" test never worked, all 33 recordings until
+    2026-11-30 have save=none); the header gets `save=<slot> <file> <hash>` (FNV-1a 64) or `save=none` (a map
     transition). A kept recording gets a copy `<file stem>-<hash>.sav` next to it (shared by
-    recordings of the same save). Replay and Rewind load the recording's slot themselves if it still
-    holds that hash (`SaveProblem`), otherwise they only arm. "Record from the start of <mission>"
+    recordings of the same save). Replay and Rewind load the recording's slot themselves
+    (`PrepareSave`): if the slot holds that hash, as it is; else, if the copy next to the recording
+    matches, it's served for that one load (`savefiles::Serve`; ended in `OnLoadEnd`, or in `Tick`
+    once the mode isn't ArmedReplay). Otherwise they only arm. "Record from the start of <mission>"
     arms and loads slot 2 + `CurrentMission()`.
   - **Loading a slot** (`SendLoad`, game thread in `OnClientTick`): inject a Pressed + Released key
     event *named* `GBA_QuickLoad`. For a slot other than 13 the binding's Command FString is
