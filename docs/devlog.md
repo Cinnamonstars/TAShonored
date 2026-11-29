@@ -1230,9 +1230,11 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   still fails fast-forwarded, low-fps frames should also run at normal speed (they cost little).
 - **The mission end, checked in-game (2026-11-30):** the whole 32,196-frame Campbell recording
   (rec-20261129-020123-from22021), fast-forwarded to frame 32024. It went through all three
-  loading screens by itself. It ran at normal speed for each conversation and the stats screen
-  (also at Samuel, where this time the dialog-skip frames were mostly already at normal speed). It
-  took the mission-ending choice and paused in the pub, 122 s for the whole mission. The player
+  loading screens by itself. It ran at normal speed for each conversation and the stats screen. It
+  took the mission-ending choice and paused in the pub, 122 s for the whole mission. The
+  dialog-skip bind's 5 frames at 2.46 fps (25713-25717) still ran fast-forwarded: 17 ms between
+  the "2 fps" and "250 fps" log lines instead of 2 s. The options came up anyway, so the trick
+  works on game time (0.41 s per frame, the same at any replay speed), not on real time. The player
   stayed in sync to the last frame. The random numbers drifted from frame 12751, and the load into
   L_Ovrsr_P made 475 calls instead of 476. The two later loads matched the recording exactly.
 - The Steam hooks (section 21) also showed the game reading DisQuickSave.sav by itself eight times
