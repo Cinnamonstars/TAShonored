@@ -1222,3 +1222,9 @@ once at normal speed and once fast-forwarded, with traces of the first 15,000 fr
   speed when the conversation started (so the offsets are right), went fast again 16 s later when
   it ended, and paused at the end with no desync, random numbers included. That recording didn't
   reach the stats screen, so the mission end itself is still to check.
+- The `fps 2227 2.46` line just before it is the owner's dialog-skip bind: a few frames at about
+  2 fps as the conversation starts make its options come up sooner (about 10 s saved). The
+  player's state only turns to InDialog at frame 2231, right after those frames, so they still ran
+  fast-forwarded (4 frames in 14 ms instead of 1.6 s). This time that didn't matter. The full
+  Campbell recordings use the same bind before Samuel's last conversation; if the mission end
+  still fails fast-forwarded, low-fps frames should also run at normal speed (they cost little).
