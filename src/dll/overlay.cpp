@@ -59,9 +59,8 @@ float g_imguiDeltaTime = 1.0f / 60.0f;
 
 // The mouse button that clicks the panel (settings.ini [Panel] ClickButton). ImGui sees it as
 // its left button. The overlay only reads the mouse, so the game's input gets the click too;
-// replay.cpp's KeepClickFromGame takes it back out while the cursor is over the panel. The
-// default isn't the left button because, in the Esc menu, a click the game gets also clicks
-// whatever menu item is under the panel.
+// replay.cpp's KeepClickFromGame takes it back out while the cursor is over the panel (measured:
+// with Left, the Esc menu item under the panel isn't clicked).
 struct ClickButton {
     const wchar_t* name;  // as written in settings.ini
     const char* label;    // shown in the Settings tab

@@ -98,8 +98,9 @@ regen just 20 in total.
    `%LOCALAPPDATA%\TAShonored\settings.ini`), and every panel button can get a key there too.
 
 4. The panel has three tabs. It's clickable while the game's Esc menu is open, or in interact
-   mode (Ctrl+Insert). Click with the **right mouse button** (changeable in Settings → Panel; the
-   game sees the click too, so with Left, the Esc menu item under the panel gets clicked as well).
+   mode (Ctrl+Insert). Click with the **right mouse button** (changeable in Settings → Panel).
+   A click on the panel doesn't reach the game, so with Left the Esc menu item under the panel
+   stays unclicked.
    - **Practice:** speed, health and mana (with how many blinks you have and when regen brings
      the next one), position save/load, the attempt and its ghost, and toggles for the trail,
      blink markers and no-blind (see through fade-to-black for blind tricks). *New attempt*, and

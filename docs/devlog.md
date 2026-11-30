@@ -1422,4 +1422,6 @@ line before and after showed only the intended changes at the joins.
   handed to the game thread as an atomic), the click button's press is kept from the game's input.
   The press decides for the whole click: its repeats and its release follow it. Otherwise the game
   could get a release without a press, or worse, a press without its release, and think the
-  button is still held.
+  button is still held. Checked in-game with ClickButton=Left: clicking the panel in the Esc menu
+  no longer clicks the menu item under it. So the menu (a Scaleform movie) gets its clicks through
+  the same viewport client input as the game.

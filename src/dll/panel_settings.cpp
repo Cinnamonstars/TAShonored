@@ -91,7 +91,7 @@ void DrawPanelOptions(bool interactive) {
         ImGui::EndCombo();
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("The game sees the click too: with Left, the Esc menu item under the panel gets clicked");
+        ImGui::SetTooltip("A click on the panel doesn't reach the game (not even the Esc menu under it)");
     }
     if (ImGui::Checkbox("Position and velocity numbers", &g_options.positionNumbers)) {
         settings::SetBool(L"Panel", L"ShowPositionNumbers", g_options.positionNumbers);

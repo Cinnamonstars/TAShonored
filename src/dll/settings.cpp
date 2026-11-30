@@ -31,8 +31,7 @@ void Init() {
           ";   Mouse4, Mouse5. Modifiers: Ctrl+, Shift+, Alt+ (e.g. Ctrl+Shift+F7). Empty = no key.\n"
           ";\n"
           "; [Panel] ClickButton: mouse button for the panel's buttons (Left, Right, Middle, Mouse4,\n"
-          ";   Mouse5). The game sees the click too: with Left, the Esc menu item under the panel\n"
-          ";   gets clicked as well.\n"
+          ";   Mouse5). A click on the panel doesn't reach the game.\n"
           ";\n"
           "; [NoBlind] MaxDarkness: how dark a fade-to-black may get while the blindness toggle is on\n"
           ";   (0 = never dark, 1 = normal).\n\n",

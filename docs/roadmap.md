@@ -116,6 +116,5 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   and the Steam hooks (FileWrite and FileRead) now give the trail's attempt logic the real save
   events (checked in-game 2026-11-30: a quicksave/quickload trick keeps the attempt, a mission
   start begins a new one).
-- **Keeping panel clicks from the game:** a click over the panel is now kept from the game's input
-  (devlog section 22). To check: with [Panel] ClickButton=Left, does clicking the panel in the Esc
-  menu still click the menu item under it? If it does, the menu reads the mouse another way.
+- **Keeping panel clicks from the game:** answered. A click over the panel is kept from the game's
+  input (devlog section 22); checked in-game with ClickButton=Left in the Esc menu.

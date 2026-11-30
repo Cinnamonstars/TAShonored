@@ -32,8 +32,8 @@ live in `CLAUDE.local.md` (not committed).
   default Right; the owner's middle button is a jump macro) acts as ImGui's left button. The
   game's input gets that click too; `KeepClickFromGame` (replay.cpp) keeps it from the game while
   the cursor is over the panel (`overlay::MouseOverPanel`, from WantCaptureMouse), the press
-  deciding for its repeats and release. Whether the Esc menu (Scaleform) then stops seeing it is
-  untested; until then Left may still click the menu item under the panel. The player
+  deciding for its repeats and release. Measured: with Left, the Esc menu (Scaleform) item under
+  the panel isn't clicked any more, so the menu takes its mouse clicks through the same input. The player
   is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call
   sees the scaled clock. overlay.cpp draws the status line and a tab bar; the selected tab is saved
   in [Panel] Tab (ImGui doesn't persist it). The tabs are in `panel_practice.cpp` (readouts, mana
