@@ -81,6 +81,8 @@ std::atomic<float> g_effectiveFps{60.0f};  // the fps the fixed step uses right 
 std::atomic<float> g_fpsOverride{0.0f};    // set by a replay (0 = none)
 // While inputs are recorded or replayed, fixed step, lockstep and reseed-on-load are locked on.
 std::atomic<bool> g_forced{false};
+// What those three were before they were forced on: put back when the recording or replay ends.
+std::atomic<bool> g_savedFixed{false}, g_savedLockstep{true}, g_savedReseed{false};
 // The last load's random numbers (count and hash): two loads of the same save match.
 uint32_t g_lastLoadCalls = 0, g_lastLoadHash = 0;  // game thread only
 bool g_lastLoadValid = false;
@@ -549,10 +551,19 @@ void ReseedNow() {
 }
 
 void SetForcedForInputs(bool on) {
+    if (on == g_forced) return;
     if (on) {
+        g_savedFixed = g_fixedWanted.load();
+        g_savedLockstep = g_lockstepWanted.load();
+        g_savedReseed = g_reseedOnLoad.load();
         g_fixedWanted = true;
         g_lockstepWanted = true;
         g_reseedOnLoad = true;
+    } else {
+        // The next frame applies them (BeforeFrame), like a click in the panel would.
+        g_fixedWanted = g_savedFixed.load();
+        g_lockstepWanted = g_savedLockstep.load();
+        g_reseedOnLoad = g_savedReseed.load();
     }
     g_forced = on;
 }

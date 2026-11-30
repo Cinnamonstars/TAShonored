@@ -29,8 +29,11 @@ live in `CLAUDE.local.md` (not committed).
 - `src/dll/overlay.cpp`: Dear ImGui overlay, non-interactive (NoInputs) except in interact mode
   (Ctrl+Insert, the `MovePanel` action) and while the game's Esc menu is open. Then the cursor
   comes from GetCursorPos scaled to the back buffer, and the click button ([Panel] ClickButton,
-  default Right; the owner's middle button is a jump macro) acts as ImGui's left button. The game
-  still sees that click, so Left would also click the Esc menu item under the panel. The player
+  default Right; the owner's middle button is a jump macro) acts as ImGui's left button. The
+  game's input gets that click too; `KeepClickFromGame` (replay.cpp) keeps it from the game while
+  the cursor is over the panel (`overlay::MouseOverPanel`, from WantCaptureMouse), the press
+  deciding for its repeats and release. Whether the Esc menu (Scaleform) then stops seeing it is
+  untested; until then Left may still click the menu item under the panel. The player
   is read once per frame. ImGui DeltaTime is overridden with real time, since its own QPC call
   sees the scaled clock. overlay.cpp draws the status line and a tab bar; the selected tab is saved
   in [Panel] Tab (ImGui doesn't persist it). The tabs are in `panel_practice.cpp` (readouts, mana
@@ -89,13 +92,16 @@ live in `CLAUDE.local.md` (not committed).
     frame's feet; the end is where mode leaves 1 (move). They're drawn as a green takeoff ring, an
     orange landing ring and an arrow in the landing color (`world::Arrow`, the head faces the
     camera). The ghost's are the same colors, fainter. The ghost's trail fades from pale to pink
-    by its run time. Trail (lines + ghost dot) and blink markers are separate toggles, saved as
+    by its run time. Your trail is white where a blink moved you (`Point::blink`: samples while
+    mode is 1, plus the first after; the game's velocity stays near 0 then, so the speed color
+    said "slow"). Trail (lines + ghost dot) and blink markers are separate toggles, saved as
     [Trail] Show / ShowBlinks.
   - Entering a map shows a split against the ghost's n-th entry into the same map.
   - The ghost is drawn per map; the ghost dot is at the same run time.
   - Ghost files: `*.ghost`, text v2: `map=` lines, an optional `finish=`, point lines with a map
-    index and camera columns (cam xyz, pitch/yaw/roll raw, fov; for future replays), `blink=`
-    lines. Readers skip unknown lines and extra columns. Only segments within
+    index, camera columns (cam xyz, pitch/yaw/roll raw, fov; for future replays) and a blink
+    flag (15th column; 14-column files have none), `blink=` lines. Readers skip unknown lines and
+    extra columns. Only segments within
     80 m are drawn. Export writes the run just completed (on the stats screen), else the last
     finished attempt, else the current one.
   - The hotkey thread only sets atomic request flags.
@@ -221,7 +227,9 @@ live in `CLAUDE.local.md` (not committed).
       - the file loads but the game doesn't within 30 frames: the replay ends.
     - Recordings: your own key gets past the loading screen and is noted as `key=`.
     - Take over requests wait for the first frame after a load.
-  - Arming forces fixed step, lockstep and reseed-on-load. F8 and the research controls are locked.
+  - Arming forces fixed step, lockstep and reseed-on-load; when the recording or replay ends they're
+    put back as they were. F8 and the research controls are locked meanwhile. The armed-replay
+    line says when TAShonored loads the save itself (`ReplayStatus::loadingSave`).
   - `*.tasinputs` is text (header: map=, mission=, difficulty=, start=, load=, fps=, settings=): per-frame event lines, `keys`/`cursor`/`fps` change lines, and
     a `check` line per frame (pos, vel, yaw, pitch, rand hash; compared exactly), plus `load`
     lines. Unknown lines are skipped.

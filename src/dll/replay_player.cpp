@@ -525,6 +525,7 @@ bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
         s = ReplayStatus{};
         s.file = rec->file;
         s.frames = rec->frames;
+        s.fromTransition = rec->fromTransition;
         s.pauseAt = pauseAt;
     });
     LOG("Replay armed: %s (%u frames, map %s%s), waiting for a load", rec->file.c_str(), rec->frames,

@@ -60,14 +60,8 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
 The research-only trace and input-probe code is removed (devlog section 22).
 
 Small open checks:
-- `determinism::SetForcedForInputs(false)` doesn't turn fixed step, lockstep and reseed back off
-  after a recording. Is that intended?
-- The TAS tab's armed-replay line says "load the save … was recorded from" even when the replay
-  loads it by itself.
 - Loading a recording's save copy into a slot the account doesn't have (someone else's manual
   save) is untested: the game might check its own list of saves first.
-- Blink stretches of the trail are colored "slow" (blue), because the game's velocity stays near
-  zero during a blink. They could get their own color.
 
 **Change from the plan:** slowdown was meant to use the engine's time dilation (what Bend Time
 uses). That changes how much game time each frame covers, and the run's tricks are frame-rate
@@ -122,7 +116,6 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   and the Steam hooks (FileWrite and FileRead) now give the trail's attempt logic the real save
   events (checked in-game 2026-11-30: a quicksave/quickload trick keeps the attempt, a mission
   start begins a new one).
-- **`m_OriginalActorLocation`** (blink): when the game sets it. Nothing reads it any more.
-- **Keeping panel clicks from the game:** the overlay only reads the mouse, so the game also
-  gets the click. The input hooks from milestone 5 can now keep it from the game; so far they only
-  do that while recording (in interact mode).
+- **Keeping panel clicks from the game:** a click over the panel is now kept from the game's input
+  (devlog section 22). To check: with [Panel] ClickButton=Left, does clicking the panel in the Esc
+  menu still click the menu item under it? If it does, the menu reads the mouse another way.

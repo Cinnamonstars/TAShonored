@@ -52,7 +52,8 @@ void ToggleReseedOnLoad();
 void ReseedNow();           // at the start of the next frame
 
 // --- For input recording and replay (replay.cpp) ---
-// Locks fixed step, lockstep and reseed-on-load on (the panel can't change them) while true.
+// Locks fixed step, lockstep and reseed-on-load on (the panel can't change them) while true;
+// false puts back what they were before.
 void SetForcedForInputs(bool on);
 bool ControlsLocked();
 void SetFpsOverride(float fps);  // a replay's fps for the coming frames (0 = back to normal)

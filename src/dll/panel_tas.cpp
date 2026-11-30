@@ -160,7 +160,13 @@ void DrawInputs(bool interactive) {
         }
         case replay::Mode::ArmedReplay: {
             replay::ReplayStatus s = replay::Status();
-            ImGui::TextColored(kWarn, "Replay armed: load the save %s was recorded from", s.file.c_str());
+            if (!s.loadingSave.empty()) {
+                ImGui::TextColored(kWarn, "Replay armed: loading %s", s.loadingSave.c_str());
+            } else if (s.fromTransition) {
+                ImGui::TextColored(kWarn, "Replay armed: go through the map transition %s starts at", s.file.c_str());
+            } else {
+                ImGui::TextColored(kWarn, "Replay armed: load the save %s was recorded from", s.file.c_str());
+            }
             ImGui::SameLine();
             if (ImGui::Button("Cancel##play")) replay::ToggleReplay();
             if (s.pauseAt >= 0) ImGui::TextDisabled("It fast-forwards to frame %d and pauses there", s.pauseAt);

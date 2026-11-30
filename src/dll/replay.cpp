@@ -83,11 +83,30 @@ using keynames::UnrealKeyName;
 std::unordered_map<int32_t, bool> g_ourKeyCache;  // game thread only
 uint32_t g_ourKeyCacheGeneration = 0;            // hotkeys::Generation() the cache was built for
 
-bool IsOurKey(int32_t nameIndex) {
-    if (overlay::InteractModeOn() &&
-        Lower(game::NameText(nameIndex)) == Lower(UnrealKeyName(overlay::ClickButtonVk()))) {
+// Is this the mouse button that clicks the panel ([Panel] ClickButton)?
+bool IsClickButton(int32_t nameIndex) {
+    return Lower(game::NameText(nameIndex)) == Lower(UnrealKeyName(overlay::ClickButtonVk()));
+}
+
+// A click on the panel is for the panel, so the game doesn't get it (in the Esc menu it would also
+// click the menu item under the panel). The press decides for the whole click: a press kept from
+// the game keeps its repeats and its release too, and a press the game got gets its release, so
+// the game never sees half a click (a button it thinks is still held). Game thread.
+bool g_clickKept = false;
+bool KeepClickFromGame(const Event& e) {
+    if (e.gamepad || e.event == 4) return false;
+    if (e.event == 0 || e.event == 3) {  // Pressed, DoubleClick
+        if (!overlay::MouseOverPanel() || !IsClickButton(e.name)) return false;
+        if (e.event == 0) g_clickKept = true;
         return true;
     }
+    if (!g_clickKept || !IsClickButton(e.name)) return false;
+    if (e.event == 1) g_clickKept = false;  // Released: the click is over
+    return true;
+}
+
+bool IsOurKey(int32_t nameIndex) {
+    if (overlay::InteractModeOn() && IsClickButton(nameIndex)) return true;
     if (uint32_t generation = hotkeys::Generation(); generation != g_ourKeyCacheGeneration) {
         g_ourKeyCache.clear();  // a key was rebound in the Settings tab
         g_ourKeyCacheGeneration = generation;
@@ -135,6 +154,13 @@ bool SendLoad(int32_t slot) {
     g_loadSlot = slot;
     g_quickloadKey = name;
     return true;
+}
+
+// The load for the armed replay was sent: the panel says so. Returns what's being loaded.
+std::string NoteLoadingSave(const Recording& rec) {
+    std::string what = rec.saveFile + (savefiles::ServedSlot() >= 0 ? " (the recording's copy)" : "");
+    SetStatus([&](ReplayStatus& s) { s.loadingSave = what; });
+    return what;
 }
 
 // Gets the recording's save ready to load from its slot. Returns why loading the slot now
@@ -257,6 +283,7 @@ void TickRewind() {
     } else if (SendLoad(rec->saveSlot)) {
         timectl::SetFastForward(true);
         g_rewindLoadDeadline = timectl::RealSeconds() + 10.0;
+        NoteLoadingSave(*rec);
         snprintf(toast, sizeof(toast), "Rewinding to frame %u", target);
     } else {
         savefiles::StopServing("the load wasn't sent");
@@ -386,8 +413,7 @@ void Tick() {
     std::string problem = PrepareSave(*rec);
     if (problem.empty() && SendLoad(rec->saveSlot)) {
         if (timectl::IsPaused()) timectl::TogglePause();  // the game thread sends the load
-        bool copy = savefiles::ServedSlot() >= 0;
-        overlay::Toast(("Replay: loading " + rec->saveFile + (copy ? " (the recording's copy)" : "")).c_str());
+        overlay::Toast(("Replay: loading " + NoteLoadingSave(*rec)).c_str());
         return;
     }
     savefiles::StopServing("the load wasn't sent");
@@ -499,6 +525,7 @@ void OnClientTick() {
 
 bool HandleRealEvent(const Event& event) {
     if (event.kind == 'K' && DropDuplicatePress(event)) return false;
+    if (event.kind == 'K' && KeepClickFromGame(event)) return false;
     Mode mode = g_mode;
     if (mode == Mode::Idle) return true;
     // While replaying, only the recording speaks: every real event is kept from the game

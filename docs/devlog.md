@@ -1404,3 +1404,22 @@ to another's state, it got a small function instead: the player calls `OpenShado
 
 The code was moved by a script, cut at marker lines, not retyped. A sorted comparison of every
 line before and after showed only the intended changes at the joins.
+
+**The small open checks.**
+- A recording or replay forces the fixed step, the lockstep clock and reseeding on. Before, they
+  stayed on after it ended. Now `SetForcedForInputs(true)` remembers how they were, and `false`
+  puts that back.
+- The armed-replay line said "load the save … was recorded from" even when the replay loads it by
+  itself. Now it says "loading DisQuickSave.sav" (or "go through the map transition" for one that
+  starts at a transition).
+- The trail is white where a blink moved you. The speed color comes from the game's velocity, and
+  that stays near zero while a blink carries you, so those stretches were drawn blue ("slow"). A
+  trail point sampled while the blink moves you is marked, and so is the first one after it: the
+  line to it is the blink's last stretch. Ghost files get a 15th column for it; files without it
+  still read.
+- A click on the panel no longer reaches the game. The overlay reads the mouse itself, so the game
+  got every click as well. Now, while the cursor is over the panel (ImGui's `WantCaptureMouse`,
+  handed to the game thread as an atomic), the click button's press is kept from the game's input.
+  The press decides for the whole click: its repeats and its release follow it. Otherwise the game
+  could get a release without a press, or worse, a press without its release, and think the
+  button is still held.

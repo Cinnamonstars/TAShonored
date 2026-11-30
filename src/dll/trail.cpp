@@ -31,6 +31,9 @@ struct Point {
     float speed;
     uint16_t map;         // index into Track::maps
     bool startsSegment;   // don't connect to the previous point (teleport, load)
+    // The line to this point is part of a blink. The game's velocity stays near 0 while a blink
+    // moves you, so these lines get their own color instead of the speed's.
+    bool blink;
     // The camera, so a replay can show what you saw: where it was, where it looked
     // (Unreal rotation units, 65536 = 360 degrees; yaw isn't wrapped to one turn) and its
     // horizontal FOV. fov 0 = the camera wasn't readable then.
@@ -148,6 +151,8 @@ constexpr ImU32 kGhostLandingColor = IM_COL32(255, 170, 50, 140);
 constexpr ImU32 kGhostEarlyColor = IM_COL32(225, 215, 255, 150);
 constexpr ImU32 kGhostLateColor = IM_COL32(255, 60, 190, 150);
 constexpr ImU32 kGhostDotColor = IM_COL32(200, 150, 255, 220);
+// Your trail where a blink moved you: white, outside the blue-to-red speed colors.
+constexpr ImU32 kBlinkTrailColor = IM_COL32(255, 255, 255, 230);
 
 Track g_current;
 // Your finished attempts, newest first: the last one from each starting map. shared_ptr lets
@@ -187,6 +192,7 @@ bool g_pendingLoadDecision = false;
 // Blink detection: checked every frame, because a blink lasts only a few frames.
 bool g_blinkWasUnderway = false;  // last frame: blink moving or just arrived
 bool g_blinkMoving = false;       // a recorded blink has started and not arrived yet
+bool g_blinkTrail = false;        // the next trail point ends a blink stretch (Point::blink)
 bool g_havePreviousFeet = false;
 game::Vec3 g_previousFeet{};
 Blink g_blink{};                  // the blink in progress
@@ -209,6 +215,7 @@ float DistanceSquared(const game::Vec3& a, const game::Vec3& b) {
 void BreakTrail() {
     g_breakNext = true;
     g_blinkMoving = false;
+    g_blinkTrail = false;
     g_havePreviousFeet = false;
 }
 
@@ -239,12 +246,12 @@ bool WriteGhostFile(const std::wstring& path, const Track& track) {
     fprintf(f, "%s\n", kFileHeader);
     for (const std::string& m : track.maps) fprintf(f, "map=%s\n", m.c_str());
     if (track.Completed()) fprintf(f, "finish=%.4f\n", track.finishTime);
-    fprintf(f, "points=%zu\n# time x y z speed newSegment mapIndex camX camY camZ pitch yaw roll fov\n",
+    fprintf(f, "points=%zu\n# time x y z speed newSegment mapIndex camX camY camZ pitch yaw roll fov blink\n",
             track.points.size());
     for (const Point& p : track.points) {
-        fprintf(f, "%.4f %.2f %.2f %.2f %.1f %d %d %.2f %.2f %.2f %d %d %d %.2f\n", p.time, p.position.x,
+        fprintf(f, "%.4f %.2f %.2f %.2f %.1f %d %d %.2f %.2f %.2f %d %d %d %.2f %d\n", p.time, p.position.x,
                 p.position.y, p.position.z, p.speed, p.startsSegment ? 1 : 0, int(p.map), p.camera.x, p.camera.y,
-                p.camera.z, int(p.view.pitch), int(p.view.yaw), int(p.view.roll), p.fov);
+                p.camera.z, int(p.view.pitch), int(p.view.yaw), int(p.view.roll), p.fov, p.blink ? 1 : 0);
     }
     fprintf(f, "# blink= time startX startY startZ endX endY endZ mapIndex\n");
     for (const Blink& b : track.blinks) {
@@ -289,12 +296,14 @@ bool ReadGhostFile(const std::wstring& path, Track& out, bool headerOnly) {
             continue;
         }
         Point p{};
-        int segment = 0, map = 0;
-        int fields = sscanf_s(line, "%f %f %f %f %f %d %d %f %f %f %d %d %d %f", &p.time, &p.position.x,
+        int segment = 0, map = 0, blink = 0;
+        int fields = sscanf_s(line, "%f %f %f %f %f %d %d %f %f %f %d %d %d %f %d", &p.time, &p.position.x,
                               &p.position.y, &p.position.z, &p.speed, &segment, &map, &p.camera.x, &p.camera.y,
-                              &p.camera.z, &p.view.pitch, &p.view.yaw, &p.view.roll, &p.fov);
-        if (fields == 14 && map >= 0 && size_t(map) < out.maps.size()) {
+                              &p.camera.z, &p.view.pitch, &p.view.yaw, &p.view.roll, &p.fov, &blink);
+        // 14 columns: a file written before the blink column was added (no blink stretches then).
+        if (fields >= 14 && map >= 0 && size_t(map) < out.maps.size()) {
             p.startsSegment = segment != 0;
+            p.blink = blink != 0;
             p.map = uint16_t(map);
             out.points.push_back(p);
         }
@@ -816,6 +825,10 @@ void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens
     }
     uint16_t mapIndex = g_current.MapIndex(map);
     TrackBlink(p, mapIndex);
+    // Points sampled while a blink moves you are blink points, and so is the first one after it:
+    // the line to it is the blink's last stretch. A blink between two samples still marks the next.
+    bool blinking = p.blinkActive && p.blinkMode == game::kBlinkMove;
+    if (blinking) g_blinkTrail = true;
 
     if (g_attemptTime < g_nextSampleTime) return;
     g_nextSampleTime = g_attemptTime + kSampleInterval;
@@ -827,6 +840,8 @@ void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens
     point.speed = std::sqrt(p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y + p.velocity.z * p.velocity.z);
     point.map = mapIndex;
     point.startsSegment = g_breakNext;
+    point.blink = g_blinkTrail;
+    g_blinkTrail = blinking;
     point.camera = p.view.location;
     point.view = p.view.rotation;
     point.fov = p.view.valid ? p.view.fov : 0.f;
@@ -852,7 +867,10 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer, 
         }
         if (blinks) DrawBlinks(draw, cam, viewer, ghost, map, kGhostTakeoffColor, kGhostLandingColor, 1.5f);
     }
-    if (lines) DrawTrack(draw, cam, viewer, g_current, map, [](const Point& p) { return SpeedColor(p.speed); }, 3.0f);
+    if (lines) {
+        DrawTrack(draw, cam, viewer, g_current, map,
+                  [](const Point& p) { return p.blink ? kBlinkTrailColor : SpeedColor(p.speed); }, 3.0f);
+    }
     if (blinks) DrawBlinks(draw, cam, viewer, g_current, map, kTakeoffColor, kLandingColor, 2.5f);
 
     // The ghost dot: where the ghost was at this run time, if that's in this map.
@@ -907,6 +925,8 @@ void DrawLegend() {
     ImGui::TextColored(TextColor(kTakeoffColor), "takeoff");
     ImGui::SameLine();
     ImGui::TextColored(TextColor(kLandingColor), "landing");
+    ImGui::SameLine();
+    ImGui::TextColored(TextColor(kBlinkTrailColor), "travel");
     ImGui::SameLine();
     ImGui::TextDisabled("  ghost");
     ImGui::SameLine();

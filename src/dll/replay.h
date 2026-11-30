@@ -110,6 +110,9 @@ struct ReplayStatus {
     int32_t pauseAt = -1;             // fast-forwarding to this frame, then pausing (-1 = no)
     bool loading = false;             // going through one of the recording's loading screens
     std::string loadingMap;           // ...to this map
+    // Armed: the save TAShonored is loading for it ("" = you load it), or it starts at a transition.
+    std::string loadingSave;
+    bool fromTransition = false;
 };
 ReplayStatus Status();
 

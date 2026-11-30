@@ -39,6 +39,7 @@ IDirect3DDevice9* g_device = nullptr;
 std::atomic<HWND> g_window{nullptr};
 std::atomic<bool> g_panelVisible{true};
 std::atomic<bool> g_layoutMode{false};  // panel can be dragged with the mouse
+std::atomic<bool> g_mouseOverPanel{false};  // the panel takes the mouse and the cursor is over it
 std::atomic<bool> g_unloadRequested{false};
 std::string g_layoutIniPath;  // ImGui keeps a pointer to this, so it must outlive the context
 std::atomic<bool> g_shutdownRequested{false};
@@ -57,8 +58,10 @@ double g_trailMs = 0.0, g_pickupsMs = 0.0, g_triggersMs = 0.0, g_panelMs = 0.0;
 float g_imguiDeltaTime = 1.0f / 60.0f;
 
 // The mouse button that clicks the panel (settings.ini [Panel] ClickButton). ImGui sees it as
-// its left button. The game sees the click too, which is why the default isn't the left
-// button: in the Esc menu that would also click whatever game menu item is under the panel.
+// its left button. The overlay only reads the mouse, so the game's input gets the click too;
+// replay.cpp's KeepClickFromGame takes it back out while the cursor is over the panel. The
+// default isn't the left button because, in the Esc menu, a click the game gets also clicks
+// whatever menu item is under the panel.
 struct ClickButton {
     const wchar_t* name;  // as written in settings.ini
     const char* label;    // shown in the Settings tab
@@ -411,6 +414,9 @@ void RenderFrame(IDirect3DDevice9* device) {
                   NowSeconds());
 
     ImGui::NewFrame();
+    // NewFrame worked out whether the cursor is over one of our windows; the game thread asks
+    // (MouseOverPanel) so a click there doesn't reach the game.
+    g_mouseOverPanel = interactive && ImGui::GetIO().WantCaptureMouse;
     DrawWorld(player, level);
     DrawWatermark();
     DrawTimeBanner();
@@ -488,6 +494,7 @@ HWND GameWindow() { return g_window; }
 void TogglePanel() { g_panelVisible = !g_panelVisible; }
 
 bool InteractModeOn() { return g_layoutMode; }
+bool MouseOverPanel() { return g_mouseOverPanel; }
 int ClickButtonVk() { return kClickButtons[g_click.load()].vk; }
 const char* ClickButtonHint() { return kClickButtons[g_click.load()].hint; }
 int ClickButtonCount() { return kClickButtonCount; }

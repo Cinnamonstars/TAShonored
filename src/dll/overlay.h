@@ -15,6 +15,7 @@ HWND GameWindow();                 // null until the overlay has initialized
 void TogglePanel();
 void ToggleLayoutMode();           // interact mode: click the panel's buttons, drag it; position is saved
 bool InteractModeOn();
+bool MouseOverPanel();             // the panel takes the mouse and the cursor is over it (any thread)
 int ClickButtonVk();               // the mouse button that clicks the panel ([Panel] ClickButton)
 const char* ClickButtonHint();     // "right-click"
 // Choosing the click button (Settings tab, render thread). SetClickButton saves it.
