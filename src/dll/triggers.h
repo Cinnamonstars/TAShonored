@@ -15,11 +15,14 @@
 // per actor; the list is refreshed every two seconds, as streaming levels come and go.
 // Disabled ones (no collision, or switched off) are drawn faint. Devlog section 14.
 //
+// Invisible walls can also be static meshes that are hidden in game but still block (devlog
+// section 23). Those are drawn as their collision boxes, in their own category.
+//
 // Triggers whose Kismet events lead to a map change are magenta and labeled with the map, and so
 // are interactables (doors, boats) whose "used" event does, as a ring (kismet.h, devlog section 16).
 namespace tas::triggers {
 
-enum class Category { Triggers, Blocking, PainWater, Streaming, Count };
+enum class Category { Triggers, Blocking, HiddenMeshes, PainWater, Streaming, Count };
 const char* CategoryName(Category c);
 
 void LoadSettings();  // once at startup: [Triggers] in settings.ini

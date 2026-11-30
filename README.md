@@ -46,7 +46,8 @@ trails and ghosts, position save/load, input recording with exact replays, and a
     Each kind can be switched off.
   - **Triggers:** wireframes of the level's trigger volumes and triggers, with their real shapes,
     named like the level scripts name them; faint when switched off. Optional: invisible walls
-    (blocking volumes), pain and water volumes, level streaming volumes.
+    (blocking volumes, and hidden meshes that block), pain and water volumes, level streaming
+    volumes.
   - **Map changes:** the doors and conversations that change the map or end the mission are drawn
     in their own color (magenta), labeled with where they lead. A conversation's marker is at the
     feet of the person you talk to (e.g. Samuel at the end of a mission).

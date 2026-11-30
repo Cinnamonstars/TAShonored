@@ -1425,3 +1425,56 @@ line before and after showed only the intended changes at the joins.
   button is still held. Checked in-game with ClickButton=Left: clicking the panel in the Esc menu
   no longer clicks the menu item under it. So the menu (a Scaleform movie) gets its clicks through
   the same viewport client input as the game.
+
+## 23. Invisible walls that aren't volumes
+
+In the intro (L_Tower_P), with blocking volumes shown, the owner stood on top of an invisible wall
+that had no wireframe, while other blocking volumes nearby had one.
+
+**What the trigger overlay draws.** Each actor's class is walked up to a known name (section 14).
+Only actors that are a `BlockingVolume` (or extend it) count as invisible walls. Anything else is
+skipped unless its Kismet changes the map.
+
+**What the wall really is.** A new probe, `tools/probe/standing_on.py`, reads the actor the
+player stands on: every actor has a `Base` field (+0x110), set to what it's standing on. Here it
+was a `StaticMeshCollectionActor`, not a volume. When a level is cooked, its separate static mesh
+actors are merged into a few of these, each holding many meshes as *components* (this one: 46, in
+`Actor.AllComponents` +0x44). The one under the feet:
+- mesh `Env_Blockout.collisions.Collision_model`, a 1 m cube (0..100 units in its own coordinates);
+- `HiddenGame` on (never drawn), `CollideActors` and `BlockActors` on: an invisible wall.
+
+The loaded levels of L_Tower_P have 2,645 static mesh components. 70 are hidden and block: 62
+`Collision_model`, 5 `metal_platforms_01.platform_small_01`, 3 `Env_Blockout.staticmeshes.Cube_100`.
+65 of them collide now; the other 5 have `CollideActors` off. None is hidden, colliding and
+non-blocking, so "hidden + BlockActors" is the right filter.
+
+**Its shape.** A static mesh's simple collision is in `StaticMesh.BodySetup` → `AggGeom`, the same
+structure as a volume's brush (section 14), here with one box (`KBoxElem`: a matrix `TM` placing the
+box in the mesh, and its full sizes X, Y, Z). The mesh's `UseSimpleBoxCollision` says the player
+collides with these boxes rather than with the mesh's triangles.
+
+The box is in the mesh's own coordinates. The component's `LocalToWorld` matrix moves it into
+the world. Its rows are where the mesh's x, y and z axes point, and how long they are, and the
+last row is the position. For the wall under the feet:
+
+| Row | Value | Means |
+| --- | --- | --- |
+| x axis | 0.8, 0, 0 | the cube's x is stretched to 0.8 m |
+| y axis | 0, 9.85, 0 | its y to 9.85 m |
+| z axis | 0, 0, 40 | its z to 40 m |
+| position | 12640, 21823, 2500 | where the mesh's corner (0,0,0) lands |
+
+So the 1 m cube becomes a wall 0.8 m thick, 9.85 m long and 40 m tall, from z 2500 to 6500. The
+feet were at z 6504, so the player was standing on its top. A turned wall shows up as rows that
+mix axes (another `Collision_model` has 0.71, 0.71, 0 in its x row: turned 45°).
+
+**Drawn now:** Settings > Hidden collision meshes (invisible walls), off by default ([Triggers]
+HiddenMeshes), pale cyan, labeled with the mesh name up close. `triggers.cpp` goes through the
+components of every `StaticMeshActorBase` actor at each scan and keeps the hidden ones that
+block. A mesh with no box collision is drawn as its own bounding box (`StaticMesh.Bounds` +0x8C,
+native, measured: the cube's is 50,50,50 ± 50), turned with the mesh. A mesh whose collision is
+off (its own `CollideActors` or its actor's `bCollideActors`) is drawn faint. One that a script
+shows (`HiddenGame` cleared) disappears from the overlay, since it's a visible mesh then.
+
+One oddity left: this wall's `BlockNonZeroExtent` reads false, which in UE3 should let a player's
+collision cylinder through, yet the player stands on it. Not filtered on.

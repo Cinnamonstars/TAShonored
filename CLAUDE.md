@@ -129,7 +129,10 @@ live in `CLAUDE.local.md` (not committed).
   cylinder), optional Blocking / pain+water / LevelStreaming volumes; shapes from
   BrushAggGeom.ConvexElems transformed by LocalToWorld, diagonals of flat faces dropped, checked
   against PrimitiveComponent.Bounds (falls back to that box). Faint = bCollideActors off (or
-  disabled). Settings [Pickups], [Triggers].
+  disabled). Optional hidden collision meshes (devlog section 23): invisible walls can be static
+  meshes, components of a StaticMeshCollectionActor (cooking merges static meshes into those);
+  kept per component when HiddenGame + BlockActors, drawn as the mesh's BodySetup box elements
+  (else its bounds) through the component's LocalToWorld. Settings [Pickups], [Triggers].
 - `src/dll/kismet.cpp`: does an actor's Kismet lead to a map change (devlog section 16; render
   thread, called from triggers.cpp's scan).
   - It follows Actor.GeneratedEvents through SequenceOp.OutputLinks, memoized per op.
@@ -330,7 +333,11 @@ live in `CLAUDE.local.md` (not committed).
   +0x44. PrimitiveComponent: LocalToWorld +0x60 (row-vector matrix), Bounds +0xCC (origin,
   extent, sphere radius). BrushComponent.BrushAggGeom +0x1C8 (ConvexElems +0x24; KConvexElem
   0x64 bytes: VertexData +0, FaceTriData +0x18). Trigger.CylinderComponent +0x248
-  (CollisionHeight +0x1C4 = half height, CollisionRadius +0x1C8).
+  (CollisionHeight +0x1C4 = half height, CollisionRadius +0x1C8). Actor.Base +0x110 (what it
+  stands on), Actor.AllComponents +0x44, ActorComponent.Owner +0x48. PrimitiveComponent +0x114
+  (HiddenGame 0x4), +0x118 (CollideActors 0x10, BlockActors 0x40). StaticMeshComponent.StaticMesh
+  +0x1DC. StaticMesh: BodySetup +0x88 (AggGeom +0x44, BoxElems +0x50; KBoxElem 0x50 bytes: TM +0,
+  full sizes X/Y/Z +0x40), Bounds +0x8C (native, measured), UseSimpleBoxCollision +0xC4.
 - Pickups: DisPickup_Base flags +0x384 (being destroyed 0x2, on an NPC 0x4), m_pTravellingTowardPC
   +0x388. DisElixirMana / DisElixirHealth / DisWhaleBoneCharm by class.
   DisAbstractItemPickup.m_pTweaks +0x3B0 -> m_pAbstractItem +0xDC, compared with pawn

@@ -44,12 +44,24 @@ constexpr uint32_t kSpawnedPawns = 0x264;            // DishonoredSpawner.m_Spaw
 // .m_DialogOneShots (+0x4), a TArray of DisSpeakerOneShotInfo (8 bytes, m_pOneShot +0).
 constexpr uint32_t kPawnOneShots = 0xC80 + 0x4;
 constexpr uint32_t kPawnCylinder = 0x3E0;            // Pawn.CylinderComponent (CollisionHeight +0x1C4)
+// Hidden collision meshes (devlog section 23):
+constexpr uint32_t kAllComponents = 0x44;            // Actor.AllComponents (TArray of components)
+constexpr uint32_t kComponentOwner = 0x48;           // ActorComponent.Owner
+constexpr uint32_t kPrimitiveFlags = 0x114;          // PrimitiveComponent: HiddenGame 0x4
+constexpr uint32_t kPrimitiveCollision = 0x118;      // PrimitiveComponent: CollideActors 0x10, BlockActors 0x40
+constexpr uint32_t kStaticMesh = 0x1DC;              // StaticMeshComponent.StaticMesh
+constexpr uint32_t kMeshBodySetup = 0x88;            // StaticMesh.BodySetup: its simple collision
+constexpr uint32_t kMeshBounds = 0x8C;               // StaticMesh.Bounds (native, measured): origin, extent, radius
+constexpr uint32_t kMeshSimpleBox = 0xC4;            // StaticMesh.UseSimpleBoxCollision (bit 0)
+constexpr uint32_t kBoxElems = 0x44 + 0xC;           // RB_BodySetup.AggGeom (+0x44) .BoxElems (+0xC)
+constexpr uint32_t kBoxElemSize = 0x50;              // KBoxElem: TM (4x4 matrix) +0, full sizes X/Y/Z +0x40
 constexpr float kUnitsPerMetre = 100.0f;
 constexpr float kLabelDistance = 20.0f * kUnitsPerMetre;
 constexpr float kMarkerRadius = 60.0f;               // the ring around an interactable that changes the map
 constexpr ImU32 kMapChangeColor = IM_COL32(255, 80, 255, 255);
 
 // MapChangeActor: any other actor whose "used" event leads to a map change (a door, a boat).
+// CollisionMesh: a hidden static mesh that blocks. Its entry is the mesh's component, not an actor.
 enum class Kind : uint8_t {
     Other,
     TriggerVolume,
@@ -59,7 +71,8 @@ enum class Kind : uint8_t {
     Physics,
     Water,
     Streaming,
-    MapChangeActor
+    MapChangeActor,
+    CollisionMesh
 };
 
 struct Shape {
@@ -71,7 +84,7 @@ struct Shape {
 };
 
 struct Volume {
-    uintptr_t actor = 0, cls = 0;
+    uintptr_t actor = 0, cls = 0;  // for a CollisionMesh: the component and its class
     Kind kind = Kind::Other;
     std::string name;  // the actor's object name, e.g. "TriggerVolume_12" (as Kismet refers to it)
     Shape shape;
@@ -81,10 +94,11 @@ struct Volume {
     bool speakerIsPawn = false;                  // ...an NPC: the ring goes at its feet
 };
 
-constexpr const char* kCategoryNames[] = {"Triggers", "Blocking volumes (invisible walls)", "Pain and water volumes",
+constexpr const char* kCategoryNames[] = {"Triggers", "Blocking volumes (invisible walls)",
+                                          "Hidden collision meshes (invisible walls)", "Pain and water volumes",
                                           "Level streaming volumes"};
-constexpr const wchar_t* kCategoryKeys[] = {L"Triggers", L"Blocking", L"PainWater", L"Streaming"};
-constexpr bool kCategoryDefaults[] = {true, false, false, false};
+constexpr const wchar_t* kCategoryKeys[] = {L"Triggers", L"Blocking", L"HiddenMeshes", L"PainWater", L"Streaming"};
+constexpr bool kCategoryDefaults[] = {true, false, false, false, false};
 
 std::atomic<bool> g_visible{false};
 std::atomic<bool> g_categories[size_t(Category::Count)];
@@ -222,6 +236,7 @@ Vec3 MarkerSpot(const Volume& v) {
 Category CategoryOf(Kind kind) {
     switch (kind) {
         case Kind::Blocking: return Category::Blocking;
+        case Kind::CollisionMesh: return Category::HiddenMeshes;
         case Kind::Physics:
         case Kind::Water: return Category::PainWater;
         case Kind::Streaming: return Category::Streaming;
@@ -244,6 +259,16 @@ Vec3 Transform(const float m[16], const Vec3& v) {
             v.x * m[2] + v.y * m[6] + v.z * m[10] + m[14]};
 }
 
+// The 12 edges of a box from its 8 corners (corner i has bit 0 = +x side, bit 1 = +y, bit 2 = +z):
+// each corner joins the corners that differ in one bit.
+void CornerEdges(const Vec3 (&c)[8], Shape& out) {
+    for (int i = 0; i < 8; ++i) {
+        for (int bit : {1, 2, 4}) {
+            if (!(i & bit)) out.edges.push_back({c[i], c[i | bit]});
+        }
+    }
+}
+
 // The 12 edges of the box the engine keeps around the component (axis-aligned, world space).
 void BoxEdges(const Vec3& origin, const Vec3& extent, Shape& out) {
     Vec3 c[8];
@@ -251,11 +276,52 @@ void BoxEdges(const Vec3& origin, const Vec3& extent, Shape& out) {
         c[i] = {origin.x + (i & 1 ? extent.x : -extent.x), origin.y + (i & 2 ? extent.y : -extent.y),
                 origin.z + (i & 4 ? extent.z : -extent.z)};
     }
+    CornerEdges(c, out);
+}
+
+// A box given in a mesh's own space: half sizes `half` around the origin of `boxToMesh` (which can
+// also turn it), placed in the world by the component's `meshToWorld`.
+void MeshBoxEdges(const float boxToMesh[16], const Vec3& half, const float meshToWorld[16], Shape& out) {
+    Vec3 c[8];
     for (int i = 0; i < 8; ++i) {
-        for (int bit : {1, 2, 4}) {
-            if (!(i & bit)) out.edges.push_back({c[i], c[i | bit]});
-        }
+        Vec3 corner{i & 1 ? half.x : -half.x, i & 2 ? half.y : -half.y, i & 4 ? half.z : -half.z};
+        c[i] = Transform(meshToWorld, Transform(boxToMesh, corner));
     }
+    CornerEdges(c, out);
+}
+
+// A hidden mesh's shape. Its collision is in the mesh's own coordinates; the component's
+// LocalToWorld matrix scales, turns and moves it into the world (the wall in the intro is a 1 m
+// cube stretched to 0.8 x 9.85 x 40 m). The shape is the boxes of the mesh's simple collision
+// (StaticMesh.BodySetup -> AggGeom.BoxElems: each a matrix TM and full sizes X, Y, Z), which the
+// player collides with when UseSimpleBoxCollision is on. Otherwise (per-triangle collision, or
+// other simple shapes), the mesh's own bounding box: the right place, maybe a little too big.
+bool MeshShape(uintptr_t component, uintptr_t mesh, Shape& out) {
+    float meshToWorld[16], bounds[7];
+    if (!mesh || !game::ReadMemory(component + kLocalToWorld, meshToWorld, sizeof(meshToWorld)) ||
+        !game::ReadMemory(component + kBounds, bounds, sizeof(bounds))) {
+        return false;
+    }
+    out.center = {bounds[0], bounds[1], bounds[2]};
+    out.radius = bounds[6];
+    uint32_t simpleBox = 0;
+    uintptr_t body = 0, boxes = 0;
+    int32_t boxCount = 0;
+    if (game::ReadValue(mesh + kMeshSimpleBox, simpleBox) && (simpleBox & 1) && game::ReadValue(mesh + kMeshBodySetup, body) &&
+        game::ReadValue(body + kBoxElems, boxes) && game::ReadValue(body + kBoxElems + 4, boxCount) && boxes &&
+        boxCount > 0 && boxCount <= 64) {
+        for (int32_t i = 0; i < boxCount; ++i) {
+            float elem[19];  // TM (16 floats), then X, Y, Z
+            if (!game::ReadMemory(boxes + uintptr_t(i) * kBoxElemSize, elem, sizeof(elem))) return false;
+            MeshBoxEdges(elem, {elem[16] * 0.5f, elem[17] * 0.5f, elem[18] * 0.5f}, meshToWorld, out);
+        }
+        return true;
+    }
+    float meshBounds[7];  // origin, extent, radius, in mesh space
+    if (!game::ReadMemory(mesh + kMeshBounds, meshBounds, sizeof(meshBounds)) || !(meshBounds[6] > 0.f)) return false;
+    const float boxToMesh[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, meshBounds[0], meshBounds[1], meshBounds[2], 1};
+    MeshBoxEdges(boxToMesh, {meshBounds[3], meshBounds[4], meshBounds[5]}, meshToWorld, out);
+    return true;
 }
 
 // A volume's real shape: the convex hulls of its brush, as triangles. Each edge between two
@@ -362,6 +428,42 @@ bool BuildShape(const Volume& v, Shape& out) {
     return true;
 }
 
+// Static meshes that are hidden in game but still block: invisible walls made of meshes instead
+// of volumes. Cooking merges most of a level's static meshes into a few
+// StaticMeshCollectionActors, so they're components of those (Actor.AllComponents): one entry
+// per component. Shapes already read (`known`) are kept, like the volumes'.
+void AddCollisionMeshes(uintptr_t actor, const std::unordered_map<uintptr_t, size_t>& known, std::vector<Volume>& next) {
+    uintptr_t data = 0;
+    int32_t count = 0;
+    if (!game::ReadValue(actor + kAllComponents, data) || !game::ReadValue(actor + kAllComponents + 4, count) || !data ||
+        count <= 0 || count > 4096) {
+        return;
+    }
+    std::vector<uintptr_t> components(static_cast<size_t>(count));
+    if (!game::ReadMemory(data, components.data(), sizeof(uintptr_t) * components.size())) return;
+    for (uintptr_t component : components) {
+        uintptr_t cls = game::ObjectClass(component);
+        uint32_t flags = 0, collision = 0;
+        if (!cls || !IsA(cls, "StaticMeshComponent") || !game::ReadValue(component + kPrimitiveFlags, flags) ||
+            !game::ReadValue(component + kPrimitiveCollision, collision) || !(flags & 0x4) || !(collision & 0x40)) {
+            continue;  // not a mesh, shown, or doesn't block
+        }
+        if (auto found = known.find(component); found != known.end() && g_volumes[found->second].cls == cls) {
+            next.push_back(std::move(g_volumes[found->second]));
+            continue;
+        }
+        Volume v;
+        v.actor = component;
+        v.cls = cls;
+        v.kind = Kind::CollisionMesh;
+        uintptr_t mesh = 0;
+        game::ReadValue(component + kStaticMesh, mesh);
+        v.name = game::ObjectName(mesh);  // e.g. "Collision_model"
+        if (!MeshShape(component, mesh, v.shape)) continue;
+        next.push_back(std::move(v));
+    }
+}
+
 void Scan(uintptr_t pawn) {
     bool newPawn = pawn != g_scannedPawn;
     if (newPawn) {  // a load: every actor is new
@@ -378,6 +480,7 @@ void Scan(uintptr_t pawn) {
     for (uintptr_t actor : g_actors) {
         uintptr_t cls = game::ObjectClass(actor);
         if (!cls) continue;
+        if (IsA(cls, "StaticMeshActorBase")) AddCollisionMeshes(actor, known, next);
         if (auto found = known.find(actor); found != known.end() && g_volumes[found->second].cls == cls) {
             next.push_back(std::move(g_volumes[found->second]));
             continue;
@@ -424,6 +527,7 @@ ImU32 ColorOf(Kind kind, uint32_t volumeFlags) {
     switch (kind) {
         case Kind::Trigger: return IM_COL32(255, 140, 40, 255);
         case Kind::Blocking: return IM_COL32(190, 190, 205, 255);
+        case Kind::CollisionMesh: return IM_COL32(140, 225, 235, 255);
         case Kind::Streaming: return IM_COL32(90, 220, 110, 255);
         case Kind::Water: return IM_COL32(70, 150, 255, 255);
         case Kind::Physics: return (volumeFlags & 0x2) ? IM_COL32(255, 70, 70, 255) : IM_COL32(70, 150, 255, 255);
@@ -483,6 +587,16 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const Vec3& viewer) {
         bool active = v.kind == Kind::Streaming ? !(volumeFlags & 0x2) : (flags2 & 0x10000000) != 0;
         if (v.kind == Kind::DynamicTriggerVolume && game::ReadValue(v.actor + kDynamicEnabled, dynamicFlags)) {
             active = active && (dynamicFlags & 1);
+        }
+        if (v.kind == Kind::CollisionMesh) {
+            // A component: its own flags, and its actor's bCollideActors (both must be on to collide).
+            uint32_t flags = 0, collision = 0;
+            uintptr_t owner = 0;
+            if (!game::ReadValue(v.actor + kPrimitiveFlags, flags) || !(flags & 0x4)) continue;  // shown now: a visible mesh
+            game::ReadValue(v.actor + kPrimitiveCollision, collision);
+            flags2 = 0;
+            if (game::ReadValue(v.actor + kComponentOwner, owner)) game::ReadValue(owner + kActorFlags2, flags2);
+            active = (collision & 0x10) && (flags2 & 0x10000000);
         }
         if (marker) active = true;  // something you use: its collision doesn't matter
         // A map change whose events are all switched off (or used up) doesn't fire (yet).

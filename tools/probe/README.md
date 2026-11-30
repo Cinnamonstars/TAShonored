@@ -15,6 +15,7 @@ Run them with the game loaded into a level: `python -I tools/probe/<script>.py`
 | `live.py` | Prints the player's mana, regen and blink state a few times |
 | `tweaks.py` | Prints the mana regen tuning values from the game's tweak objects |
 | `record_regen.py` | Waits for a mana change, then logs mana/regen/blink changes at 50 Hz |
+| `standing_on.py [margin]` | What the player stands on: its Base actor, actors near the feet, and the static meshes under them with their collision boxes |
 
 `mem.py` holds the shared process-reading helpers. The addresses at the top of each script are
 for 1.2; another patch needs `find_gnames.py`/`find_gobjects.py` run again and the constants updated.
