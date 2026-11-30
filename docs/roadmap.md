@@ -56,13 +56,6 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
    - Not copied into a slot after all. The game reads saves through Steam's cloud storage, so
      TAShonored answers those reads with `<file>-<hash>.sav` (next to the recording) for that one
      load. No slot is overwritten, and Steam Cloud never sees it.
-6. **Sequence-break research,** after the tool work.
-   - Leads:
-     - the fade flag World+0x184 (section 5);
-     - the leaning-camera clip;
-     - what the game checks before a level transition or cutscene;
-     - gaps in blocking volumes (now visible with the Triggers highlight).
-   - The exec command notes' slot numbers are off by one; the correct ones are in section 12.
 
 Before a public release: compile the trace and probe code out (a CMake option, off in Release).
 
@@ -123,7 +116,7 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   animation; time dilation (LiveSplit's cutscene speed-up) certainly does.
 - **Input editor:** done (devlog section 18).
 
-## Open checks and research leads
+## Open checks
 
 - **Save-file reads** (`savefiles.cpp`): answered. The game goes through Steam (devlog section 21),
   and the Steam hooks (FileWrite and FileRead) now give the trail's attempt logic the real save
@@ -131,8 +124,6 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   start begins a new one).
 - **`m_OriginalActorLocation`** (blink): when the game sets it. The trail logs its distance from
   the measured blink start.
-- **Fade flag:** at 100% fade the game sets `World+0x184` after two timer checks. Its meaning is
-  unknown; a lead for fade-based tricks (devlog section 5).
 - **Keeping panel clicks from the game:** the overlay only reads the mouse, so the game also
   gets the click. The input hooks from milestone 5 can now keep it from the game; so far they only
   do that while recording (in interact mode).

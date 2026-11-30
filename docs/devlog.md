@@ -826,8 +826,8 @@ path.
 
 **Switched off.** Kismet can switch events on and off (`bEnabled`), and an event can be limited to
 firing N times (`MaxTriggerCount`). A map change whose events are all off or used up is drawn
-faint and labeled "(event off)". That's useful for sequence breaks: it shows which triggers only
-come alive after something else has happened.
+faint and labeled "(event off)": it shows which triggers only come alive after something else
+has happened.
 
 **Interactables.** For an actor that isn't a trigger or volume, only its "used" events count
 (`SeqEvent_Used`, `DisSeqEvent_Used`, `DisSeqEvent_Interact`) and conversation choices

@@ -70,8 +70,7 @@ trails and ghosts, position save/load, input recording with exact replays, and a
     change inputs and replay from there. Recordings are also plain text.
   - Known limit: the random numbers can still drift a little during a long replay, usually without
     affecting the player.
-- **Next:** research into sequence breaks. See [docs/roadmap.md](docs/roadmap.md) for the full
-  plan.
+- **Next:** see [docs/roadmap.md](docs/roadmap.md) for the plan and the open checks.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
 +1 every 0.1 s until those 20 are back. Only the last cast counts, so quick chains of blinks

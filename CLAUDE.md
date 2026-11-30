@@ -350,8 +350,7 @@ live in `CLAUDE.local.md` (not committed).
   set. It doesn't wait for the load. (1.3+ use +0x2F4 instead of +0x2E0.)
 - The log is opened with _SH_DENYNO, so it can be read while the game runs.
 - Fade (0x6C5B9A): alpha = clamp(Camera.FadeAmount). At 100% it also sets World+0x184 = 1 if
-  Camera+0x3F4 > Engine+0x474 and World+0x180 > Engine+0x478. That flag's meaning is unknown and
-  is a research lead for fade-based tricks.
+  Camera+0x3F4 > Engine+0x474 and World+0x180 > Engine+0x478. That flag's meaning is unknown.
 - Time/RNG globals: GIsBenchmarking 0x1380974, GUseFixedTimeStep 0x138922C (read, never set),
   GFixedDeltaTime 0x11ED6B0 (double, 1/30 or -FPS=), GDeltaTime 0x11ED6B8, GCurrentTime 0x1389198,
   GSRandSeed 0x13891A8. -FIXEDSEED: srand(0) + GSRandSeed 0 at startup (0x5FF1E0); 0x576F10 also
