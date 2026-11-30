@@ -2,7 +2,7 @@
 
 A practice and TAS-style toolkit for **Dishonored (2012)** speedrunning: an in-game overlay
 with live movement and mana readouts, time control (slowdown, pause, frame advance), path
-trails and ghosts, position save/load, and input recording with exact replays.
+trails and ghosts, position save/load, input recording with exact replays, and an input editor.
 
 > **Practice only.** TAShonored is not allowed in leaderboard runs. While it's loaded it always
 > shows a `PRACTICE TOOL` watermark, so footage recorded with it can't be mistaken for a run.
@@ -47,21 +47,31 @@ trails and ghosts, position save/load, and input recording with exact replays.
   - **Triggers:** wireframes of the level's trigger volumes and triggers, with their real shapes,
     named like the level scripts name them; faint when switched off. Optional: invisible walls
     (blocking volumes), pain and water volumes, level streaming volumes.
+  - **Map changes:** the doors and conversations that change the map or end the mission are drawn
+    in their own color (magenta), labeled with where they lead. A conversation's marker is at the
+    feet of the person you talk to (e.g. Samuel at the end of a mission).
   - Blink aim distance and height.
 - **Milestone 5 (in testing):** input recording and replay.
   - Record your inputs from a save load, then replay them from the same save. The game runs on a
     fixed time step with reseeded random numbers, so replays repeat the run exactly. Checkpoints
     on every frame show whether it stayed in sync.
+  - Recordings go on through loading screens, such as doors and mission ends. A whole mission
+    replays in sync: tested with High Overseer Campbell, from its start save to the pub,
+    also fast-forwarded. The replay gets past "press any key" by itself.
+  - Each recording keeps a copy of the save it starts from. If that save slot holds a different
+    save later (you quicksaved again, or the recording is someone else's), the replay loads the
+    copy instead. Your own save files and Steam Cloud are never touched: the game is handed the
+    copy for that one load.
   - **Take over** a replay at any frame and keep playing yourself. The result is a new recording,
     so you can redo just the part after a mistake.
-  - **Rewind:** one key goes back a few seconds. It loads your quicksave, fast-forwards the replay
-    to just before where you were, and pauses there for you to take over.
-  - Recordings are plain text and can be edited in any text editor.
-  - Known limit: a rare one-frame wobble in an NPC animation job changes the random numbers.
-    Usually that doesn't affect the player, but once it moved the camera by one unit after a
-    landing.
-- **Next:** the input editor. See
-  [docs/roadmap.md](docs/roadmap.md) for the full plan.
+  - **Rewind:** one key goes back a few seconds. It loads the recording's save, fast-forwards the
+    replay to just before where you were, and pauses there for you to take over.
+  - **Input editor:** a frame-by-frame grid of the recording's keys, plus the mouse movement, to
+    change inputs and replay from there. Recordings are also plain text.
+  - Known limit: the random numbers can still drift a little during a long replay, usually without
+    affecting the player.
+- **Next:** research into sequence breaks. See [docs/roadmap.md](docs/roadmap.md) for the full
+  plan.
 
 Mana regen, as measured: every cast restarts a 3 s delay and queues 20 mana. Regen then adds
 +1 every 0.1 s until those 20 are back. Only the last cast counts, so quick chains of blinks
@@ -108,14 +118,17 @@ regen just 20 in total.
    - **Record:** click *Record from the next load*, then load a save (a quicksave works). Or click
      *Record from the start of <mission>*: it loads the mission's start save for you. That save is
      the same for everyone who reached the mission the same way, which makes the recording good
-     for sharing. Recording starts when the level is loaded and ends with *Stop* or at the next
-     loading screen. Files go to `%LOCALAPPDATA%\TAShonored\replays\<mission>\<map>\`, with a copy
-     of the save the recording starts from (`DisMission1-<code>.sav`). The panel only lists the
-     recordings of the mission and map you're in.
+     for sharing. Recording starts when the level is loaded and ends with *Stop*. It goes on
+     through loading screens; uncheck *Keep recording through loading screens* to make it end at
+     the next one instead. Files go to `%LOCALAPPDATA%\TAShonored\replays\<mission>\<map>\`, with
+     a copy of the save the recording starts from (e.g. `DisMission1-<code>.sav`). Share both
+     files. The panel only lists the recordings of the mission and map you're in.
    - **Replay:** pick a recording and click *Replay*. It loads the save the recording starts from by
-     itself, as long as that save slot still holds the same save; otherwise it tells you to load it
-     yourself. While it plays, your keyboard and mouse don't reach the game, but pause, frame
-     advance and slow motion work. The panel shows the frame and whether it's still in sync.
+     itself: from its slot if that still holds the same save, else from the copy next to the
+     recording. If you click it in the Esc menu, the save loads when you close the menu. Only a
+     recording that starts at a map transition (not a save) waits for you to get there. While it
+     plays, your keyboard and mouse don't reach the game, but pause, frame advance and slow motion
+     work. The panel shows the frame and whether it's still in sync.
    - **Take over:** during a replay, click *Take over* (or press its key) and your own input
      starts at the next frame. Typical use: pause at the frame you want, hold the keys you want
      to be holding, take over, then advance or unpause. Keys the replay was holding are released
@@ -128,7 +141,12 @@ regen just 20 in total.
      (changeable in Settings → TAS). Then take over as above. You still dismiss the loading screen
      with a key, as usual.
    - **Fast-forward to frame:** check it next to *Replay* and pick a frame. The replay
-     fast-forwards there and pauses.
+     fast-forwards there and pauses. Conversations and the mission stats screen play at normal
+     speed, because their voice lines and animations run on real time.
+   - **Edit:** opens the input editor for the selected recording. Each row is a frame, each column
+     a key; click cells to change when a key is held, drag the mouse columns, insert or delete
+     frames. *Save as new* never overwrites the original. *Replay to here* saves, replays and
+     pauses at the selected frame, ready to take over. It works with the mouse only.
    - While paused during recording or replay, the panel doesn't react to clicks (no frames are
      drawn). Use the hotkeys, or hold the click while you advance a frame.
    - While recording or replaying, the game runs on a fixed time step at your fps cap (fps binds
@@ -140,9 +158,10 @@ To move the panel, drag it with the same mouse button. The position is remembere
 TAShonored keeps its files in `%LOCALAPPDATA%\TAShonored\`: the log (`TAShonored.log`, which says
 what happened if something goes wrong), the settings, the saved panel layout, ghosts
 (`ghosts\<mission>\`), input recordings (`replays\<mission>\<map>\`), and the copy of the DLL that
-the loader injects. Missions are numbered like the main menu's list (`1 Dishonored` ...
-`9 The Light at the End`). An intermission in the Hound Pits counts toward the mission after it,
-as in LiveSplit's splits. That way the original DLL is never locked and can be updated while the game runs.
+the loader injects. That way the original DLL is never locked and can be updated while the game
+runs. Missions are numbered like the main menu's list (`1 Dishonored` ... `9 The Light at the
+End`). An intermission in the Hound Pits counts toward the mission after it, as in LiveSplit's
+splits.
 
 ## Building
 

@@ -14,7 +14,7 @@ feature works is in `devlog.md`.
 | Instant position save/load (position, velocity, view, mana) | Medium | In testing (milestone 4) |
 | Path trail plus a ghost of your previous attempt | Medium | In testing (milestone 4) |
 | Input recording | Medium | In testing (milestone 5) |
-| Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): exact within one map from a save load, plus take over. Rare RNG drift |
+| Replay that reproduces a run exactly | Hard (research) | In testing (milestone 5): a whole mission (Campbell, start to pub) replays in sync, across loading screens and fast-forwarded (devlog sections 19-21). The random numbers can still drift a little without moving the player |
 | Full world rewind | Not realistic as in emulators | Done the realistic way (milestone 5): quickload, fast-forward the replay, pause, take over |
 | Pickup highlights (potions, runes, charms, ammo) | Medium | Done (2026-11-28, devlog section 14) |
 | Trigger and volume highlights | Medium | Done (2026-11-28, devlog sections 14 and 16), including map changes: doors and the conversations that end a mission |
@@ -24,7 +24,7 @@ feature works is in `devlog.md`.
 
 After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
 
-1. **Mark map-change triggers.** Done 2026-11-28 (devlog section 16); conversations retest pending.
+1. **Mark map-change triggers.** Done 2026-11-28 (devlog section 16), including the ring on Samuel.
    - Follow each trigger's Kismet events to see whether it leads to a map change:
      - Actor.GeneratedEvents +0x230 → SequenceEvent (SeqEvent_Touch) → SequenceOp.OutputLinks
        +0xAC (0x38-byte entries; Links +0: LinkedOp +0, InputLinkIdx +4).
@@ -45,13 +45,12 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
 4. **Recordings that continue through map transitions.** Done 2026-11-28 (devlog section 19):
    tested from Campbell's start to the pub. Replays of it drifted, and the drift was traced to
    one game system's random numbers coming a frame early or late. With a sequence per call site,
-   a whole Campbell run replayed in sync (section 20).
-   - A recording ends at `replay::OnLoadStart`, so a mission-start recording covers only the
-     mission's first map.
-   - Needed for mission-length or full-game TAS:
-     - keep recording across the load (it's already reseeded at its start and end);
-     - record and inject the loading screen's "press any key";
-     - number frames across loads, with a `map=` line per stretch.
+   a whole Campbell run replayed in sync (section 20), and on 2026-11-30 also fast-forwarded through
+   the mission end (conversations and the stats screen run at normal speed).
+   - A recording goes on through each loading screen, with a `load` line where the next map
+     starts; frames count on across loads.
+   - A replay presses the loading screen's "press any key" itself, with the key the recording
+     used.
 5. **Install a recording's bundled save.** Done 2026-11-30 (devlog section 21); a slot the
    account doesn't have is untested.
    - Not copied into a slot after all. The game reads saves through Steam's cloud storage, so
@@ -70,6 +69,10 @@ Before a public release: compile the trace and probe code out (a CMake option, o
 Small open checks:
 - `determinism::SetForcedForInputs(false)` doesn't turn fixed step, lockstep and reseed back off
   after a recording. Is that intended?
+- The TAS tab's armed-replay line says "load the save … was recorded from" even when the replay
+  loads it by itself.
+- Loading a recording's save copy into a slot the account doesn't have (someone else's manual
+  save) is untested: the game might check its own list of saves first.
 - Blink stretches of the trail are colored "slow" (blue), because the game's velocity stays near
   zero during a blink. They could get their own color.
 
@@ -90,11 +93,10 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 3. **Quick practice wins:** time control, position save/load, trails and ghosts, ability HUD.
    *Done, milestone 4 in testing.*
 4. **Research:** recording, replay and determinism. *Done, milestone 5 in testing (devlog
-   section 9): recordings from a save load replay exactly, and a replay can be taken over at any
-   frame. The NPC face-job wobble still drifts the random numbers in some runs; once it changed
-   the camera by one unit.*
-5. **If step 4 works:** rewind and the input editor. *Rewind done (devlog section 10); the input
-   editor is next.*
+   sections 9, 19-21): recordings from a save load replay exactly, across loading screens, and a
+   replay can be taken over at any frame. A random number sequence per call site fixed the NPC
+   face-job drift (section 20).*
+5. **If step 4 works:** rewind and the input editor. *Both done (devlog sections 10 and 18).*
 
 ## Notes for the open features
 
@@ -115,9 +117,11 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   just the player (position save/load already does this), or rewind by loading a save and
   replaying inputs to an earlier frame, which is how PC TAS tools work. Replay plus take over
   already does this by hand, and Rewind puts it on one key (devlog section 10). Fast-forward is
-  limited by drawing (about 1.2-1.5x at 250 fps). Skipping drawing would likely desync, since
-  what's on screen affects animation; time dilation (LiveSplit's cutscene speed-up) certainly does.
-- **Input editor:** only after replay works.
+  limited by drawing: 200-480 frames per second at a 250 fps fixed step, depending on the map
+  (2026-11-30). Conversations and the stats screen run at normal speed, since voice lines and
+  menus run on real time. Skipping drawing would likely desync, since what's on screen affects
+  animation; time dilation (LiveSplit's cutscene speed-up) certainly does.
+- **Input editor:** done (devlog section 18).
 
 ## Open checks and research leads
 
