@@ -111,6 +111,9 @@ void DrawPracticeOptions() {
     }
     bool pause = trail::PauseWithMenu();
     if (ImGui::Checkbox("Attempt time stops while the Esc menu is open", &pause)) trail::SetPauseWithMenu(pause);
+    if (ImGui::Checkbox("Blink aim indicator (ring and line at the target)", &g_options.blinkAim)) {
+        settings::SetBool(L"Panel", L"ShowBlinkAim", g_options.blinkAim);
+    }
 
     ImGui::SeparatorText("Pickups shown");
     // Two columns; the table makes each column as wide as its longest label.
@@ -145,11 +148,9 @@ void DrawTasOptions() {
     if (Slider("Rewind goes back", rewind, replay::RewindSeconds(), 0.5f, 30.0f, "%.1f s")) {
         replay::SetRewindSeconds(rewind.value);
     }
-    bool atEnd = replay::TakeOverAtEnd();
-    if (ImGui::Checkbox("Take over when a replay reaches its end", &atEnd)) replay::ToggleTakeOverAtEnd();
 }
 
-// Numbers for working on TAShonored itself, and the determinism research switches.
+// Numbers for working on TAShonored itself, and the seed reseeding uses.
 void DrawDeveloper(const FrameStats& stats) {
     ImGui::Text("%.0f fps game / %.0f fps real   overlay %.2f ms per frame", stats.gameFps, stats.realFps,
                 stats.overlayMs);
@@ -163,29 +164,12 @@ void DrawDeveloper(const FrameStats& stats) {
     std::string lastSeed = rng.srandCalls ? " (last seed " + std::to_string(rng.lastSrandSeed) + ")" : "";
     ImGui::Text("srand() %u call%s seen%s   -FIXEDSEED %s", rng.srandCalls, rng.srandCalls == 1 ? "" : "s",
                 lastSeed.c_str(), rng.launchedWithFixedSeed ? "yes" : "no");
-
-    bool traces = determinism::WriteTraces();
-    if (ImGui::Checkbox("Write a trace after each reseed (research)", &traces)) determinism::SetWriteTraces(traces);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Per-frame random-number trace with callers, in the traces folder.\n"
-                          "Replays don't need it; it's for finding what still drifts.");
-    }
-    static SliderCopy<float> length;
-    if (Slider("Trace length", length, determinism::TraceLength(), 1.0f, 120.0f, "%.0f s")) {
-        determinism::SetTraceLength(length.value);
-    }
     ImGui::BeginDisabled(determinism::ControlsLocked());
     static SliderCopy<int> seed;
     if (Drag("Seed for reseeding", seed, int(determinism::Seed()), 0, INT_MAX)) {
         determinism::SetSeed(uint32_t(seed.value));
     }
     ImGui::EndDisabled();
-    if (determinism::Tracing()) {
-        ImGui::TextColored(kGood, "Tracing %.1f / %.0f s (seed %u): hands off", determinism::TraceSeconds(),
-                           determinism::TraceLength(), rng.seed);
-    } else if (std::string last = determinism::LastTraceFile(); !last.empty()) {
-        ImGui::TextDisabled("Last trace: traces\\%s", last.c_str());
-    }
 }
 
 }  // namespace
@@ -196,6 +180,7 @@ void LoadOptions() {
     g_options.positionNumbers = settings::GetBool(L"Panel", L"ShowPositionNumbers", false);
     g_options.manaGraph = settings::GetBool(L"Panel", L"ShowManaGraph", false);
     g_options.trailLegend = settings::GetBool(L"Panel", L"ShowTrailLegend", false);
+    g_options.blinkAim = settings::GetBool(L"Panel", L"ShowBlinkAim", true);
     g_options.tab = settings::GetInt(L"Panel", L"Tab", 0);
 }
 

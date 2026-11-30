@@ -2,15 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
 #include <cstring>
-#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "game.h"
-#include "log.h"
-#include "time_control.h"
 
 namespace tas::kismet {
 namespace {
@@ -34,7 +30,6 @@ constexpr uint32_t kConsoleCommands = 0x104;    // SeqAct_ConsoleCommand.Command
 
 constexpr int kMaxDepth = 300;           // ops in one chain; deeper is cut off (and the stack stays small)
 constexpr size_t kMaxScriptObjects = 300000;
-constexpr int kMaxResearchLines = 20;    // per load, for the "not drawn" research lines
 
 // What an op does, as far as map changes are concerned. Found by walking up its class chain.
 enum class Op : uint8_t {
@@ -52,31 +47,18 @@ enum class Op : uint8_t {
                         // picked a conversation choice (DisSeqEvent_DialogOutputs: Samuel's "let's go")
 };
 
-struct ClassInfo {
-    Op op = Op::Plain;
-    std::string name;  // the class's own name, e.g. "SeqAct_Delay"
-};
-
 // What a chain leads to, as short tokens: "M:<map>" PrepareMapChange, "C" CommitMapChange,
 // "E" mission end, "O:<map>" a console "open". Sorted, no duplicates.
 using Tokens = std::vector<std::string>;
 
-struct Stats {
-    uint32_t actors = 0, mapChanges = 0, ops = 0, scripts = 0, remoteEvents = 0;
-    double seconds = 0.0;
-    std::map<std::string, uint32_t> interesting;  // op classes worth a look (see NoteInteresting)
-    int researchLines = 0;
-};
-
 // Classes are never unloaded, so this one is kept across loads.
-std::unordered_map<uintptr_t, ClassInfo> g_classes;
+std::unordered_map<uintptr_t, Op> g_classes;
 // Everything below is per load (Reset()):
 std::unordered_map<uintptr_t, Tokens> g_memo;   // op -> what its chain leads to
 std::unordered_set<uintptr_t> g_onPath;         // ops on the chain being followed right now
 std::unordered_map<uintptr_t, std::vector<std::string>> g_rootPrepares;  // root script -> maps it prepares
 std::unordered_map<uint64_t, std::vector<uintptr_t>> g_remoteEvents;     // remote event name -> events
 std::unordered_set<uintptr_t> g_actorsSeen;     // actors whose script was looked for (AddRoots)
-Stats g_stats;
 
 struct Array {
     uintptr_t data = 0;
@@ -123,11 +105,10 @@ std::string Lower(std::string s) {
     return s;
 }
 
-ClassInfo InfoOf(uintptr_t cls) {
-    if (!cls) return {};
+// What an op of this class does (cached per class).
+Op OpOf(uintptr_t cls) {
+    if (!cls) return Op::Plain;
     if (auto found = g_classes.find(cls); found != g_classes.end()) return found->second;
-    ClassInfo info;
-    info.name = game::ObjectName(cls);
     static const std::pair<const char*, Op> kKnown[] = {
         {"Sequence", Op::Sequence},
         {"SeqAct_PrepareMapChange", Op::PrepareMapChange},
@@ -146,6 +127,7 @@ ClassInfo InfoOf(uintptr_t cls) {
     };
     // From the class up through the classes it extends: the first known name decides
     // (a subclass of SeqAct_PrepareMapChange still prepares a map change).
+    Op result = Op::Plain;
     bool decided = false;
     uintptr_t c = cls;
     for (int depth = 0; c && depth < 32 && !decided; ++depth, c = game::SuperClass(c)) {
@@ -153,27 +135,15 @@ ClassInfo InfoOf(uintptr_t cls) {
         if (name == "SequenceOp" || name == "SequenceObject" || name == "Object") break;
         for (const auto& [known, op] : kKnown) {
             if (name == known) {
-                info.op = op;
+                result = op;
                 decided = true;
                 break;
             }
         }
     }
     if (g_classes.size() > 4096) g_classes.clear();
-    g_classes.emplace(cls, info);
-    return info;
-}
-
-// Op classes whose names hint at loading or travel, counted for the log: a map change might be
-// done by one this file doesn't know yet.
-void NoteInteresting(const std::string& className) {
-    std::string name = Lower(className);
-    for (const char* word : {"map", "level", "travel", "mission", "console", "streaming", "chapter"}) {
-        if (name.find(word) != std::string::npos) {
-            ++g_stats.interesting[className];
-            return;
-        }
-    }
+    g_classes.emplace(cls, result);
+    return result;
 }
 
 void AddToken(Tokens& tokens, const std::string& token) {
@@ -202,18 +172,14 @@ void IndexRoot(uintptr_t root) {
     while (!scripts.empty() && objects < kMaxScriptObjects) {
         uintptr_t script = scripts.back();
         scripts.pop_back();
-        ++g_stats.scripts;
         for (uintptr_t object : ReadPointers(script + kSequenceObjects, 100000)) {
             ++objects;
-            switch (InfoOf(game::ObjectClass(object)).op) {
+            switch (OpOf(game::ObjectClass(object))) {
                 case Op::Sequence:
                     if (seen.insert(object).second) scripts.push_back(object);
                     break;
                 case Op::RemoteEvent:
-                    if (uint64_t key = ReadNameKey(object + kRemoteEventName)) {
-                        g_remoteEvents[key].push_back(object);
-                        ++g_stats.remoteEvents;
-                    }
+                    if (uint64_t key = ReadNameKey(object + kRemoteEventName)) g_remoteEvents[key].push_back(object);
                     break;
                 case Op::PrepareMapChange: {
                     int32_t name = -1;
@@ -254,12 +220,10 @@ Tokens Visit(uintptr_t op, int depth) {
     if (!op || depth > kMaxDepth) return {};
     if (auto found = g_memo.find(op); found != g_memo.end()) return found->second;
     if (!g_onPath.insert(op).second) return {};
-    ++g_stats.ops;
-    ClassInfo info = InfoOf(game::ObjectClass(op));
-    NoteInteresting(info.name);
+    Op kind = OpOf(game::ObjectClass(op));
     Tokens tokens;
     std::vector<uintptr_t> next;
-    switch (info.op) {
+    switch (kind) {
         case Op::PrepareMapChange: {
             int32_t name = -1;
             std::string map = game::ReadValue(op + kMainLevelName, name) ? game::NameText(name) : "";
@@ -295,7 +259,7 @@ Tokens Visit(uintptr_t op, int depth) {
             // Into the script: its inputs are SequenceActivated events. Its own outputs fire when
             // a FinishSequence inside is reached, so they're followed from there.
             for (uintptr_t object : ReadPointers(op + kSequenceObjects, 100000)) {
-                if (InfoOf(game::ObjectClass(object)).op == Op::SequenceActivated) next.push_back(object);
+                if (OpOf(game::ObjectClass(object)) == Op::SequenceActivated) next.push_back(object);
             }
             break;
         case Op::FinishSequence: {
@@ -305,7 +269,7 @@ Tokens Visit(uintptr_t op, int depth) {
         }
         default: break;
     }
-    if (info.op != Op::Sequence) AddOutputTargets(op, next);
+    if (kind != Op::Sequence) AddOutputTargets(op, next);
     for (uintptr_t target : next) {
         for (const std::string& token : Visit(target, depth + 1)) AddToken(tokens, token);
     }
@@ -344,8 +308,9 @@ std::string Describe(const Tokens& tokens, uintptr_t event) {
     std::vector<std::string> seen;
     std::string text;
     for (const std::string& part : parts) {
-        if (std::find(seen.begin(), seen.end(), Lower(part)) != seen.end()) continue;
-        seen.push_back(Lower(part));
+        std::string lower = Lower(part);
+        if (std::find(seen.begin(), seen.end(), lower) != seen.end()) continue;
+        seen.push_back(std::move(lower));
         text += (text.empty() ? "" : ", ") + part;
     }
     return text;
@@ -359,46 +324,19 @@ bool HasEvents(uintptr_t actor) {
 }
 
 std::optional<MapChange> MapChangeOf(uintptr_t actor, bool usedEventsOnly) {
-    double start = timectl::RealSeconds();
     MapChange change;
     Tokens all;
-    std::string eventClass, otherClass;
-    Tokens otherTokens;
-    uintptr_t otherEvent = 0;
     for (uintptr_t event : ReadPointers(actor + kGeneratedEvents, 256)) {
         Tokens found = Visit(event, 0);
         if (found.empty()) continue;
-        ClassInfo info = InfoOf(game::ObjectClass(event));
-        if (usedEventsOnly && info.op != Op::UsedEvent) {
-            // Leads to a map change, but isn't "using" the actor (e.g. a door's own event, or
-            // an NPC's death): logged so the list of event classes can be checked.
-            if (otherClass.empty()) {
-                otherClass = info.name;
-                otherTokens = found;
-                otherEvent = event;
-            }
-            continue;
-        }
+        // An interactable's other events (e.g. a door's own event, or an NPC's death) can lead to a
+        // map change too, but only using it counts.
+        if (usedEventsOnly && OpOf(game::ObjectClass(event)) != Op::UsedEvent) continue;
         change.events.push_back(event);
-        if (eventClass.empty()) eventClass = info.name;
         for (const std::string& token : found) AddToken(all, token);
     }
-    ++g_stats.actors;
-    g_stats.seconds += timectl::RealSeconds() - start;
-    std::string actorName = game::ObjectName(actor);
-    std::string actorClass = game::ObjectName(game::ObjectClass(actor));
-    if (change.events.empty()) {
-        if (!otherClass.empty() && g_stats.researchLines < kMaxResearchLines) {
-            ++g_stats.researchLines;
-            LOG("Kismet: %s (%s) has a %s event that leads to %s (not drawn: only used events count)",
-                actorName.c_str(), actorClass.c_str(), otherClass.c_str(), Describe(otherTokens, otherEvent).c_str());
-        }
-        return std::nullopt;
-    }
+    if (change.events.empty()) return std::nullopt;
     change.destination = Describe(all, change.events.front());
-    ++g_stats.mapChanges;
-    LOG("Kismet: %s (%s): %s -> %s", actorName.c_str(), actorClass.c_str(), eventClass.c_str(),
-        change.destination.c_str());
     return change;
 }
 
@@ -416,7 +354,6 @@ bool Enabled(const MapChange& change) {
 }
 
 void AddRoots(const std::vector<uintptr_t>& actors) {
-    double start = timectl::RealSeconds();
     bool added = false;
     for (uintptr_t actor : actors) {
         if (!g_actorsSeen.insert(actor).second) continue;
@@ -429,18 +366,6 @@ void AddRoots(const std::vector<uintptr_t>& actors) {
     }
     // A newly loaded level's remote events can extend chains already followed.
     if (added) g_memo.clear();
-    g_stats.seconds += timectl::RealSeconds() - start;
-}
-
-void LogSummary() {
-    LOG("Kismet: %u actors with events followed, %u map changes; %u remote events in %zu level scripts (%u scripts "
-        "in all); %u ops; %.1f ms",
-        g_stats.actors, g_stats.mapChanges, g_stats.remoteEvents, g_rootPrepares.size(), g_stats.scripts, g_stats.ops,
-        g_stats.seconds * 1000.0);
-    if (g_stats.interesting.empty()) return;
-    std::string list;
-    for (const auto& [name, count] : g_stats.interesting) list += " " + name + " x" + std::to_string(count);
-    LOG("Kismet: ops reached whose class may matter:%s", list.c_str());
 }
 
 void Reset() {
@@ -449,7 +374,6 @@ void Reset() {
     g_rootPrepares.clear();
     g_remoteEvents.clear();
     g_actorsSeen.clear();
-    g_stats = Stats{};
 }
 
 }  // namespace tas::kismet

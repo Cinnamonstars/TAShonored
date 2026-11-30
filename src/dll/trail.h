@@ -47,7 +47,6 @@ struct Screens {
 };
 
 void LoadSettings();  // once at startup: [Trail] Show, ShowBlinks, PauseWithMenu
-void MoveOldFiles();  // once at startup: ghosts from before the mission folders go into them
 
 // Render thread, every frame. Run time pauses with the Esc menu unless PauseWithMenu is off
 // (real runs keep timing while paused).
@@ -82,7 +81,6 @@ struct AttemptInfo {
 AttemptInfo Attempt();
 struct GhostInfo {
     bool present = false;  // a ghost that passes through the current map
-    bool imported = false;
     bool complete = false; // the ghost reached the mission stats screen
     std::string label;     // "best run", "last attempt" or the file name
     float seconds = 0.f;   // ghost's total run time (its mission time if complete)

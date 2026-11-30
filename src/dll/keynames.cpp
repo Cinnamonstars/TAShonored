@@ -2,7 +2,8 @@
 
 #include <windows.h>
 
-#include <cctype>
+#include <cstring>
+#include <vector>
 
 namespace tas::keynames {
 
@@ -67,15 +68,16 @@ std::string UnrealKeyName(int vk) {
 }
 
 int VirtualKeyOf(const std::string& name) {
-    // 255 entries: cheap enough to just try them all (the editor calls this per column, not per frame).
+    // Every virtual key's name, built once: a function-local static is set up on its first use
+    // (thread-safely), so later lookups only compare. The lowest virtual key with the name wins.
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> all(255);
+        for (int vk = 1; vk < 255; ++vk) all[size_t(vk)] = UnrealKeyName(vk);
+        return all;
+    }();
+    if (name.empty()) return 0;
     for (int vk = 1; vk < 255; ++vk) {
-        std::string candidate = UnrealKeyName(vk);
-        if (candidate.size() != name.size() || candidate.empty()) continue;
-        bool same = true;
-        for (size_t i = 0; i < name.size() && same; ++i) {
-            same = std::tolower(static_cast<unsigned char>(name[i])) == std::tolower(static_cast<unsigned char>(candidate[i]));
-        }
-        if (same) return vk;
+        if (_stricmp(names[size_t(vk)].c_str(), name.c_str()) == 0) return vk;
     }
     return 0;
 }

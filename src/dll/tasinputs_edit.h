@@ -58,6 +58,7 @@ bool Save(const std::wstring& path, const Doc& doc, std::string& error);
 void Rebuild(Doc& doc);  // the piano roll from the frames (Load and the edits call it)
 
 bool IsMouseButton(const std::string& key);
+std::string NameOf(const std::wstring& path);  // the file name part of a path (our names are ASCII)
 // Was the column's key held before `frame`'s events (by `held`, a column of Doc::held or an edit
 // of it)? The frame before says, except on frame 0 and after a loading screen: there the key's
 // first event says (a Released or Repeat means it was already down), or else the key reads.

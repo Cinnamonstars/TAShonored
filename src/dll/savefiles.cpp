@@ -8,7 +8,6 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <cwctype>
 #include <mutex>
 
 #include "game.h"
@@ -18,29 +17,24 @@
 namespace tas::savefiles {
 namespace {
 
-using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-using CreateFileAFn = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-CreateFileWFn g_origCreateFileW = nullptr;
-CreateFileAFn g_origCreateFileA = nullptr;
-
 std::mutex g_lock;
 std::vector<Event> g_pending;
-thread_local bool t_ourOwnAccess = false;  // TAShonored is opening a save file: not the game's doing
 
-// "C:\...\remote\DisQuickSave.sav" -> "DisQuickSave.sav" if it's a game save, else "".
-// Runs on every file open in the game (textures, sounds...), so it bails out early.
-template <class Char>
-std::string SaveName(const Char* path) {
-    const Char* name = path;
-    for (const Char* c = path; *c; ++c) {
+std::string Lower(std::string text) {
+    for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+// "DisQuickSave.sav" (or a path ending in it) -> "DisQuickSave.sav" if it's a game save, else "".
+// Keeps the original capitalization, for display.
+std::string SaveName(const char* path) {
+    const char* name = path;
+    for (const char* c = path; *c; ++c) {
         if (*c == '\\' || *c == '/') name = c + 1;
     }
-    std::string result;
-    for (const Char* c = name; *c && result.size() < 64; ++c) result.push_back(char(std::towlower(wint_t(*c))));
-    if (result.size() < 8 || result.compare(0, 3, "dis") != 0 || result.find(".sav") == std::string::npos) return {};
-    // Keep the original capitalization for display.
-    result.clear();
-    for (const Char* c = name; *c && result.size() < 64; ++c) result.push_back(char(*c));
+    std::string result(name, strnlen(name, 64));
+    std::string lower = Lower(result);
+    if (lower.size() < 8 || lower.compare(0, 3, "dis") != 0 || lower.find(".sav") == std::string::npos) return {};
     return result;
 }
 
@@ -50,32 +44,9 @@ void PushEvent(const std::string& file, bool write) {
     if (g_pending.size() < 256) g_pending.push_back({file, write});
 }
 
-template <class Char>
-void Note(const Char* path, DWORD access, DWORD disposition) {
-    if (!path || t_ourOwnAccess) return;
-    std::string file = SaveName(path);
-    if (file.empty()) return;
-    bool write = (access & (GENERIC_WRITE | FILE_WRITE_DATA)) != 0 || disposition == CREATE_ALWAYS ||
-                 disposition == CREATE_NEW || disposition == TRUNCATE_EXISTING;
-    LOG("Save file %s: %s", write ? "write" : "read", file.c_str());
-    PushEvent(file, write);
-}
-
-HANDLE WINAPI HookedCreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
-                                DWORD disposition, DWORD flags, HANDLE templateFile) {
-    Note(path, access, disposition);
-    return g_origCreateFileW(path, access, share, security, disposition, flags, templateFile);
-}
-
-HANDLE WINAPI HookedCreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
-                                DWORD disposition, DWORD flags, HANDLE templateFile) {
-    Note(path, access, disposition);
-    return g_origCreateFileA(path, access, share, security, disposition, flags, templateFile);
-}
-
 // --- Steam's cloud storage (ISteamRemoteStorage) ---
 // The game reads and writes its saves through Steam (measured, devlog section 21): the Steam
-// client opens the files, so the CreateFile hooks above never see the game's reads. The interface
+// client opens the files, so hooking the game's own file opens (CreateFile) never sees them. The interface
 // (version 006 in the game's steam_api.dll) is a C++ object, and the game keeps a pointer to it in
 // a global, set at startup from SteamRemoteStorage(). The game's save reader (exe 0x459DBC-0x459F07)
 // calls three of its functions, by their place in the object's table of functions (vtable):
@@ -112,11 +83,6 @@ std::vector<uint8_t> g_served;
 // g_serveLock.
 std::string g_lastReadName;
 double g_lastReadAt = 0.0;
-
-std::string Lower(std::string text) {
-    for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
-    return text;
-}
 
 // Caller holds g_serveLock.
 void NoteGameRead(const std::string& saveName) {
@@ -174,8 +140,9 @@ bool __fastcall HookedFileWrite(void* self, void* unusedEdx, const char* name, c
     return ok;
 }
 
-// Creates the four hooks (enabled in Install). False if the game has no Steam storage interface.
-bool CreateSteamHooks() {
+}  // namespace
+
+bool Install() {
     if (game::GetVersion() != game::Version::V12) return false;
     uintptr_t storage = 0, vtable = 0;
     void* functions[kVtGetFileSize + 1] = {};
@@ -192,24 +159,9 @@ bool CreateSteamHooks() {
                             reinterpret_cast<void**>(&g_origFileExists)) == MH_OK &&
               MH_CreateHook(functions[kVtGetFileSize], reinterpret_cast<void*>(&HookedGetFileSize),
                             reinterpret_cast<void**>(&g_origGetFileSize)) == MH_OK;
-    LOG("Steam save hooks %s: FileWrite %p, FileRead %p, FileExists %p, GetFileSize %p",
-        ok ? "created" : "failed", functions[kVtFileWrite], functions[kVtFileRead], functions[kVtFileExists],
-        functions[kVtGetFileSize]);
-    return ok;
-}
-
-}  // namespace
-
-bool Install() {
-    bool files = MH_CreateHookApi(L"kernel32", "CreateFileW", reinterpret_cast<void*>(&HookedCreateFileW),
-                                  reinterpret_cast<void**>(&g_origCreateFileW)) == MH_OK &&
-                 MH_CreateHookApi(L"kernel32", "CreateFileA", reinterpret_cast<void*>(&HookedCreateFileA),
-                                  reinterpret_cast<void**>(&g_origCreateFileA)) == MH_OK;
-    bool steam = CreateSteamHooks();
-    bool enabled = MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
-    g_steamHooked = steam && enabled;
-    LOG(files && enabled ? "Save file watch installed" : "Save file watch failed");
-    return files && enabled;
+    g_steamHooked = ok && MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+    LOG(g_steamHooked ? "Steam save hooks installed" : "Steam save hooks failed");
+    return g_steamHooked;
 }
 
 void TakeEvents(std::vector<Event>& out) {
@@ -279,11 +231,8 @@ bool ReadSlot(int slot, std::vector<uint8_t>& bytes) {
 
 bool ReadOwnFile(const std::wstring& path, std::vector<uint8_t>& bytes) {
     bytes.clear();
-    t_ourOwnAccess = true;
     FILE* f = nullptr;
-    bool opened = _wfopen_s(&f, path.c_str(), L"rb") == 0 && f;
-    t_ourOwnAccess = false;
-    if (!opened) return false;
+    if (_wfopen_s(&f, path.c_str(), L"rb") || !f) return false;
     fseek(f, 0, SEEK_END);
     long length = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -296,11 +245,8 @@ bool ReadOwnFile(const std::wstring& path, std::vector<uint8_t>& bytes) {
 }
 
 bool WriteOwnFile(const std::wstring& path, const std::vector<uint8_t>& bytes) {
-    t_ourOwnAccess = true;
     FILE* f = nullptr;
-    bool opened = _wfopen_s(&f, path.c_str(), L"wb") == 0 && f;
-    t_ourOwnAccess = false;
-    if (!opened) return false;
+    if (_wfopen_s(&f, path.c_str(), L"wb") || !f) return false;
     bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
     return fclose(f) == 0 && ok;
 }

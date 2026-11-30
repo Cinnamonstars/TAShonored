@@ -47,11 +47,7 @@ struct Editor {
 };
 Editor g_editor;
 
-std::string NameOf(const std::wstring& path) {
-    std::string name;
-    for (size_t i = path.find_last_of(L'\\') + 1; i < path.size(); ++i) name.push_back(char(path[i]));
-    return name;
-}
+using tasedit::NameOf;
 
 void Say(const std::string& text, bool bad = false) {
     g_editor.message = text;
@@ -93,7 +89,7 @@ bool SaveAsNew(std::wstring& saved) {
     const std::wstring& path = g_editor.doc.path;
     std::wstring folder = path.substr(0, path.find_last_of(L'\\') + 1);
     std::wstring stem = path.substr(folder.size());
-    if (stem.size() > 10 && stem.substr(stem.size() - 10) == L".tasinputs") stem.resize(stem.size() - 10);
+    if (stem.size() > 10 && stem.ends_with(L".tasinputs")) stem.resize(stem.size() - 10);
     if (size_t edit = stem.rfind(L"-edit"); edit != std::wstring::npos && edit + 5 < stem.size() &&
                                             stem.find_first_not_of(L"0123456789", edit + 5) == std::wstring::npos) {
         stem.resize(edit);
@@ -196,7 +192,7 @@ void AxisCell(int frame, const char* axis) {
 void DrawToolbar() {
     tasedit::Doc& doc = g_editor.doc;
     int frames = int(doc.frames.size());
-    ImGui::Text("%s   %d frames, %.1f s", NameOf(doc.path).c_str(), frames,
+    ImGui::Text("%s   %d frames, %.1f s", doc.sourceName.c_str(), frames,
                 frames > 0 ? doc.timeAt.back() + 1.0 / std::max(1.0f, doc.fpsAt.back()) : 0.0);
     if (g_editor.dirty) {
         ImGui::SameLine();
@@ -376,7 +372,7 @@ void DrawRoll() {
 
 void OpenEditor(const std::wstring& path) {
     if (g_editor.open && g_editor.dirty && path != g_editor.doc.path) {
-        Say("Save or close the edits of " + NameOf(g_editor.doc.path) + " first", true);
+        Say("Save or close the edits of " + g_editor.doc.sourceName + " first", true);
         return;
     }
     g_editor.selected = 0;

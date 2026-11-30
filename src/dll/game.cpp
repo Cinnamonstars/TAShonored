@@ -54,8 +54,6 @@ struct Offsets {
     uint32_t blinkMode;          // m_BlinkMode (byte)
     uint32_t blinkTarget;        // m_TargetPoint (Vector): where the blink will take you
     uint32_t blinkGround;        // m_TargetingDisplayGroundPoint (Vector): ground below the target
-    uint32_t blinkOrigin;        // m_OriginalActorLocation (Vector)
-    uint32_t blinkSteps;         // m_nBlinkStepsTaken (int)
 };
 
 constexpr uint32_t kImageSize12 = 0x01160000;  // SizeOfImage of the 1.2 exe
@@ -92,8 +90,6 @@ constexpr Offsets kOffsets12{
     .blinkMode = 0xC9,
     .blinkTarget = 0x60,
     .blinkGround = 0xD0,
-    .blinkOrigin = 0xB0,
-    .blinkSteps = 0x12C,
 };
 
 Version g_version = Version::Unknown;
@@ -318,8 +314,6 @@ PlayerSnapshot ReadPlayer() {
         Read(blink + o.blinkMode, s.blinkMode);
         Read(blink + o.blinkTarget, s.blinkTarget);
         Read(blink + o.blinkGround, s.blinkGround);
-        Read(blink + o.blinkOrigin, s.blinkOrigin);
-        Read(blink + o.blinkSteps, s.blinkSteps);
         // Measured in-game: while you hold the aim, the power is active and in "warmup" mode.
         s.blinkAiming = s.blinkActive && s.blinkMode == kBlinkWarmup;
     }

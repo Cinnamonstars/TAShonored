@@ -8,7 +8,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "log.h"
 #include "settings.h"
 #include "time_control.h"
 
@@ -94,9 +93,6 @@ void Scan(uintptr_t pawn) {
         ClassKind kind = cls ? KindOf(cls) : ClassKind::Other;
         if (kind != ClassKind::Other) g_pickups.push_back({actor, cls, kind});
     }
-    if (pawn != g_scannedPawn) {
-        LOG("Pickups: %zu found among %zu actors", g_pickups.size(), g_actors.size());
-    }
 }
 
 // What a pickup is right now and its label; false if it isn't one to show (picked up, coins,
@@ -170,11 +166,11 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer) 
         float dx = at.x - viewer.x, dy = at.y - viewer.y, dz = at.z - viewer.z;
         float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (distance > maxDistance) continue;
+        ImVec2 screen;
+        if (!world::Project(cam, at, screen)) continue;  // before Describe: ones behind the camera skip its reads
         Category category;
         std::string label;
         if (!Describe(p, category, label) || !g_categories[size_t(category)]) continue;
-        ImVec2 screen;
-        if (!world::Project(cam, at, screen)) continue;
 
         // Full strength in the nearer half of the range, fading to 40% at its end.
         float fade = distance < maxDistance * 0.5f ? 1.0f : 1.0f - 0.6f * (distance / maxDistance - 0.5f) * 2.0f;

@@ -7,13 +7,11 @@
 // *reset* (loading a save from before the attempt) from a save/load that's part of
 // the run (quicksave/quickload tricks, autosave loads).
 //
-// Dishonored keeps its saves in Steam Cloud's folder (DisQuickSave.sav,
-// DisAutoSave0.sav, DisMission3.sav, ...). We hook CreateFileW/CreateFileA, the Windows
-// functions every file open goes through, and note any "Dis*.sav" file (OPTIONS.sav
-// excluded). Measured: the game's own reads never come through there, because the game
-// goes through Steam's cloud storage interface and Steam opens the file (devlog section 21).
-// So the Steam calls are hooked too: the game's save reads and writes go to the log and to
-// the trail (TakeEvents), and a replay can hand the game a recording's own copy of its save (Serve).
+// Dishonored keeps its saves in Steam Cloud's folder (DisQuickSave.sav, DisAutoSave0.sav,
+// DisMission3.sav, ...) and reads and writes them through Steam's cloud storage interface: Steam
+// opens the files, not the game (measured, devlog section 21). So those Steam calls are hooked:
+// the game's save reads and writes go to the log and to the trail (TakeEvents), and a replay can
+// hand the game a recording's own copy of its save (Serve).
 namespace tas::savefiles {
 
 bool Install();
@@ -36,8 +34,7 @@ std::wstring Folder();
 // served, else its file. TAShonored's own reads don't count as the game's.
 bool ReadSlot(int slot, std::vector<uint8_t>& bytes);
 uint64_t Hash(const std::vector<uint8_t>& bytes);  // FNV-1a, 64 bits: "is it the same save?"
-// Read or write a whole file as TAShonored, e.g. the save copies next to recordings: like ReadSlot,
-// the CreateFile hooks don't take them for the game's own save reads and writes.
+// Read or write a whole file, e.g. the save copies next to recordings.
 bool ReadOwnFile(const std::wstring& path, std::vector<uint8_t>& bytes);
 bool WriteOwnFile(const std::wstring& path, const std::vector<uint8_t>& bytes);
 

@@ -7,8 +7,8 @@
 
 // Draws the level's invisible gameplay shapes as wireframes: trigger volumes and triggers (what
 // scripted events, cutscenes and map changes hang on), and optionally blocking volumes (invisible
-// walls), pain and water volumes, and level streaming volumes. For finding and checking
-// sequence breaks: where a trigger really starts, what a clip has to get past.
+// walls), pain and water volumes, and level streaming volumes: where a trigger really starts,
+// where the invisible walls are.
 //
 // A volume is drawn with its real collision shape (BrushComponent.BrushAggGeom: convex hulls,
 // transformed by the component's LocalToWorld), a trigger as its cylinder. Shapes are read once

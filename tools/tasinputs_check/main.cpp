@@ -38,7 +38,7 @@ void FindRecordings(const std::wstring& dir, std::vector<std::wstring>& out) {
         std::wstring path = dir + L"\\" + name;
         if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             FindRecordings(path, out);
-        } else if (name.size() > 10 && name.substr(name.size() - 10) == L".tasinputs") {
+        } else if (name.size() > 10 && name.ends_with(L".tasinputs")) {
             out.push_back(path);
         }
     } while (FindNextFileW(search, &found));

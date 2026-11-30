@@ -57,7 +57,7 @@ After the cleanup round of 2026-11-28 (devlog sections 11-15), in this order:
      TAShonored answers those reads with `<file>-<hash>.sav` (next to the recording) for that one
      load. No slot is overwritten, and Steam Cloud never sees it.
 
-Before a public release: compile the trace and probe code out (a CMake option, off in Release).
+The research-only trace and input-probe code is removed (devlog section 22).
 
 Small open checks:
 - `determinism::SetForcedForInputs(false)` doesn't turn fixed step, lockstep and reseed back off
@@ -78,7 +78,7 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
 1. **Investigation:** read the scripts, find the object lists, generate the headers, test the
    time-step and seed options. *The first three are done (tools/UpkDump, tools/probe). The
    time-step and seed options exist in the 1.2 exe; the panel's Determinism section switches
-   them at runtime and writes per-frame traces (devlog section 8). With the fixed step, a
+   them at runtime (devlog section 8). With the fixed step, a
    reseed at the start and end of a load and the lockstep clock, hands-off runs from the same
    save match for 15 s in one map and mostly for 57 of 60 s in another; one NPC face-animation
    job still sometimes lands a frame early. Not yet tested with input.*
@@ -122,8 +122,7 @@ dependent, so TAShonored scales the game's clock instead (devlog section 4).
   and the Steam hooks (FileWrite and FileRead) now give the trail's attempt logic the real save
   events (checked in-game 2026-11-30: a quicksave/quickload trick keeps the attempt, a mission
   start begins a new one).
-- **`m_OriginalActorLocation`** (blink): when the game sets it. The trail logs its distance from
-  the measured blink start.
+- **`m_OriginalActorLocation`** (blink): when the game sets it. Nothing reads it any more.
 - **Keeping panel clicks from the game:** the overlay only reads the mouse, so the game also
   gets the click. The input hooks from milestone 5 can now keep it from the game; so far they only
   do that while recording (in interact mode).

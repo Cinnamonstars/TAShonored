@@ -28,8 +28,8 @@ enum class Action {
     ExportGhost,
     ImportGhost,    // next ghost choice
     RestartAttempt,
-    ToggleFixedStep,  // research: the engine's fixed time step
-    ReseedTrace,      // research: reseed the random numbers now (and trace, if traces are on)
+    ToggleFixedStep,  // the engine's fixed time step
+    Reseed,           // reseed the random numbers now
     RecordInputs,     // arm a recording (starts at the next load) / cancel / stop
     RecordMissionStart,  // arm a recording and load the current mission's start save
     ReplayInputs,     // arm a replay of the selected recording (starts at the next load) / cancel / stop
@@ -50,7 +50,6 @@ uint32_t Generation();             // changes whenever a key is rebound (for cac
 // Rebinding (Settings tab). The hotkey thread takes the next key pressed, with the Ctrl/Shift/Alt
 // held at that moment, as the action's new key and saves it. Esc cancels. No hotkeys fire meanwhile.
 void StartCapture(Action action);
-void CancelCapture();
 int Capturing();                   // the action waiting for a key, or -1
 void Clear(Action action);         // no key (saved)
 bool Conflicts(Action action);     // another action has exactly the same key and modifiers

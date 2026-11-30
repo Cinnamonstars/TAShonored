@@ -138,8 +138,6 @@ void DrawInputs(bool interactive) {
                     ImGui::TextDisabled("Starts at a map transition: arm it, then go through that transition");
                 } else if (!start.empty()) {
                     ImGui::TextDisabled("Starts from %s: Replay loads it for you", start.c_str());
-                } else {
-                    ImGui::TextDisabled("Older recording: Replay waits for you to load its save");
                 }
             }
             DrawPauseAt(selected < int(files.size()) ? files[selected] : std::string());
@@ -264,9 +262,7 @@ void DrawEngineTiming(bool interactive) {
     bool onLoad = determinism::ReseedOnLoad();
     if (ImGui::Checkbox("Reseed each load (start + end)", &onLoad)) determinism::ToggleReseedOnLoad();
     ImGui::SameLine();
-    if (ImGui::Button(("Reseed now" + KeyHint(Action::ReseedTrace) + "##reseed").c_str())) {
-        determinism::ReseedAndTrace();
-    }
+    if (ImGui::Button(("Reseed now" + KeyHint(Action::Reseed) + "##reseed").c_str())) determinism::ReseedNow();
     ImGui::EndDisabled();
 }
 

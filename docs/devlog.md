@@ -1330,3 +1330,58 @@ press made the read too old. Now the 20 s count until the loading screen appears
   and a quickload 3.2 s later kept the attempt ("part of the run -> attempt continues").
 - Loading Campbell's mission start started a new attempt ("Load of DisMission1.sav: older than
   this attempt").
+
+## 22. Cleanup: the research tools come out
+
+Once replays matched, several tools that were only there to find out *why* they didn't match had
+done their job. They cost code to read and, some of them, time in every frame. Removed:
+
+- **The determinism trace** (`[Research] WriteTraces`, `TraceSeconds`, the `traces\` folder). It
+  walked the call stack on every game-thread `rand()` call and wrote one line per frame. Replays
+  only need the rand hash, which stays. The stack walk itself stays too, but only for the 8 shared
+  helpers (appFrand and co.), where mode 3 needs the helper's caller.
+- **The input probe** (`[Replay] InputLog`). It logged the order of input events in a frame and
+  kept per-caller counts. It also needed two extra hooks, `DispatchMessageW` and `PeekMessageW`,
+  that every window message of the game went through. They did nothing else, so they're gone.
+- **Research log lines**: each blink's distance from `m_OriginalActorLocation`, the game's `srand()`
+  calls, the fast-forward's frames per second, the per-load trigger and Kismet summaries.
+- **Unused fields and functions**: `PlayerSnapshot.blinkOrigin` / `blinkSteps`,
+  `GhostInfo.imported`, `hotkeys::CancelCapture`, the msvcr90 `_getptd` lookup (it only read
+  `rand()`'s state for the trace).
+- **Toasts that repeated what's on screen**: "Recording" and "Replaying" (the watermark says REC /
+  REPLAY), the hotkey capture messages (the Settings tab shows the new key), the panel button's
+  "New attempt" (the attempt time resets in the panel).
+
+Small optimizations on the way:
+
+- **`std::function` vs a template.** `replay.cpp`'s `SetStatus(change)` took a
+  `std::function`, a wrapper that can hold any callable. It hides the callable's type, so each call
+  goes through an extra indirection and may allocate memory. As a template, the compiler sees the
+  lambda itself and can inline it. It runs every replayed frame.
+- **Build a table once.** `keynames::VirtualKeyOf` rebuilt 254 key name strings on every call, and
+  `world::GroundCircle` worked out 24 sines and cosines for every ring it drew. Both are now
+  `static` tables, built the first time they're needed (C++ makes that thread-safe).
+- **Skip work for what can't be seen.** Pickups now check whether a pickup is in front of the
+  camera before reading its label data from game memory.
+- **Fewer string copies.** The triggers' class check cached by `std::string` key, so every check
+  built a string; it's keyed by the class name's text address now. The Kismet cache keeps just the
+  op, not a copy of its name.
+
+**Second round.** Nobody else has run the tool yet, so nobody has files from older builds, and the
+code that read them could go too:
+
+- **The random-number modes for older recordings.** Recordings made before the per-site sequences
+  said `facerand=1`, `rand=persite`, or nothing, and a replay switched the generator to match.
+  Every recording now uses the same scheme, so there's one: while loads are reseeded, each call
+  site gets its own sequence. The header line stays, as a note of how the file was made.
+- **Recordings without a `save=` line** used to fall back to the quicksave. Now Replay and Rewind
+  say the line is missing and only arm.
+- **Ghost files v1** (one map, no map index) and point lines without the camera columns.
+- **`MoveOldFiles`**, which moved files from before the mission folders into them once.
+- **The CreateFile hooks** in `savefiles.cpp`. They watched every file the game opened for
+  `Dis*.sav`, but the game never opens its saves itself: Steam does (section 21). The Steam hooks
+  give the trail the same events.
+- The `[Hotkeys]` key is now `Reseed` (it was `ReseedTrace`).
+
+New: **Settings > Practice > Blink aim indicator** turns off the ring and line drawn at the
+blink target while you aim ([Panel] ShowBlinkAim). The Practice tab's aim line stays.

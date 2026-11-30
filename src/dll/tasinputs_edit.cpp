@@ -1,7 +1,7 @@
 #include "tasinputs_edit.h"
 
 #include <algorithm>
-#include <cctype>
+#include <cctype>  // std::isdigit
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,14 +24,6 @@ constexpr uint32_t kMaxFrames = 2000000;  // the same limit as replay.cpp's read
 using KeySet = std::map<int, uint16_t>;
 
 bool StartsWith(const std::string& s, const char* prefix) { return s.rfind(prefix, 0) == 0; }
-
-bool SameText(const std::string& a, const char* b) {
-    size_t i = 0;
-    for (; i < a.size() && b[i]; ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
-    }
-    return i == a.size() && !b[i];
-}
 
 std::vector<std::string> SplitSpaces(const std::string& s) {
     std::vector<std::string> parts;
@@ -129,13 +121,12 @@ int TypedCharacter(const std::string& key, bool shift, bool capsLock) {
     return -1;
 }
 
-bool ShiftHeld(const Doc& doc, uint32_t frame) {
-    KeySet keys = KeysAt(doc, frame);
+bool ShiftHeld(const KeySet& keys) {
     return (StateOf(keys, 0xA0) | StateOf(keys, 0xA1)) & 0x8000;  // VK_LSHIFT, VK_RSHIFT
 }
 
 // Caps Lock is on: its toggle bit (measured: a recording with it on types "a" for Shift+A).
-bool CapsLockOn(const Doc& doc, uint32_t frame) { return StateOf(KeysAt(doc, frame), 0x14) & 1; }  // VK_CAPITAL
+bool CapsLockOn(const KeySet& keys) { return StateOf(keys, 0x14) & 1; }  // VK_CAPITAL
 
 // Rewrites one frame's events for `column` so they match `desired` (held after each frame):
 // a Pressed where it starts, a Released where it ends, a Repeat on every held frame of a mouse
@@ -171,7 +162,8 @@ void RegenerateFrame(Doc& doc, int column, const std::vector<uint8_t>& desired, 
     std::vector<Token> messages, polled;
     if (now && !before) {
         messages.push_back(ParseToken("K " + key + " Pressed"));
-        int character = TypedCharacter(key, ShiftHeld(doc, f), CapsLockOn(doc, f));
+        KeySet keys = KeysAt(doc, f);
+        int character = TypedCharacter(key, ShiftHeld(keys), CapsLockOn(keys));
         if (character >= 0) {
             char text[16];
             snprintf(text, sizeof(text), "C %X", unsigned(character));
@@ -259,14 +251,13 @@ std::string FormatFloat(float value) {
     return text;
 }
 
-// The file name part of a path.
+}  // namespace
+
 std::string NameOf(const std::wstring& path) {
     std::string name;
     for (size_t i = path.find_last_of(L"\\/") + 1; i < path.size(); ++i) name.push_back(char(path[i]));
     return name;
 }
-
-}  // namespace
 
 bool HeldBefore(const Doc& doc, size_t column, const std::vector<uint8_t>& held, uint32_t frame) {
     return StartsStretch(doc, frame) ? StartHeld(doc, column, frame) : held[frame - 1] != 0;
@@ -282,7 +273,7 @@ Token ParseToken(const std::string& text) {
     if (t.kind == 'K' && parts.size() >= 3) {
         t.name = parts[1];
         for (int i = 0; i < 4; ++i) {
-            if (SameText(parts[2], kEventNames[i])) t.event = i;
+            if (_stricmp(parts[2].c_str(), kEventNames[i]) == 0) t.event = i;
         }
         extras = 3;
     } else if (t.kind == 'A' && parts.size() >= 4) {
@@ -340,7 +331,7 @@ bool Load(const std::wstring& path, Doc& doc, std::string& error) {
             continue;
         }
         // "<frame> ...", or "check|keys|cursor|fps|load <frame> ...": a frame's line.
-        const char* words[] = {"check ", "keys ", "cursor ", "fps ", "load "};
+        static constexpr const char* words[] = {"check ", "keys ", "cursor ", "fps ", "load "};
         int word = -1;
         size_t numberAt = 0;
         if (!line.empty() && std::isdigit(static_cast<unsigned char>(line[0]))) {
@@ -654,11 +645,10 @@ int OtherEvents(const Doc& doc, uint32_t frame, std::string* text) {
     bool afterColumnKey = false;
     for (const Token& t : doc.frames[frame].events) {
         bool character = t.kind == 'C' && afterColumnKey;  // typed by a column's key
-        afterColumnKey = t.kind == 'K' && t.plain && (t.event == 0 || t.event == 2) &&
+        bool columnKey = t.kind == 'K' && t.plain && t.event >= 0 && t.event <= 2 &&
                          std::find(doc.columns.begin(), doc.columns.end(), t.name) != doc.columns.end();
-        bool column = t.kind == 'K' && t.plain && t.event >= 0 && t.event <= 2 &&
-                      std::find(doc.columns.begin(), doc.columns.end(), t.name) != doc.columns.end();
-        if (column || character || IsAxis(t, "MouseX") || IsAxis(t, "MouseY")) continue;
+        afterColumnKey = columnKey && t.event != 1;  // a Pressed or Repeat types a character
+        if (columnKey || character || IsAxis(t, "MouseX") || IsAxis(t, "MouseY")) continue;
         ++count;
         if (text) *text += (text->empty() ? "" : " | ") + t.text;
     }

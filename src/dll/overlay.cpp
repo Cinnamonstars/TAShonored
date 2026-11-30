@@ -222,9 +222,9 @@ void DrawWorld(const game::PlayerSnapshot& p, const std::string& level) {
     g_pickupsMs = Smooth(g_pickupsMs, (t2 - t1) * 1000.0);
     g_trailMs = Smooth(g_trailMs, (t3 - t2) * 1000.0);
 
-    if (p.blinkAiming) {
+    if (p.blinkAiming && panel::Opts().blinkAim) {
         // A ring on the ground below the destination, a line up to the destination,
-        // and the horizontal distance / height difference next to it.
+        // and the horizontal distance / height difference next to it (Settings > Practice).
         const ImU32 color = IM_COL32(120, 230, 255, 220);
         world::GroundCircle(draw, cam, p.blinkGround, 40.0f, color, 2.0f);
         world::Line(draw, cam, p.blinkGround, p.blinkTarget, color, 1.5f);

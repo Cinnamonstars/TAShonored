@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <map>
 #include <optional>
 #include <string>
@@ -80,7 +79,6 @@ struct Volume {
     bool dialog = false;                         // a conversation: drawn at its speaker
     uintptr_t speaker = 0, speakerClass = 0;     // ...found at each scan (FindSpeaker)
     bool speakerIsPawn = false;                  // ...an NPC: the ring goes at its feet
-    std::string speakerHow;                      // how it was found, for the log
 };
 
 constexpr const char* kCategoryNames[] = {"Triggers", "Blocking volumes (invisible walls)", "Pain and water volumes",
@@ -123,10 +121,11 @@ Kind KindOf(uintptr_t cls) {
     return kind;
 }
 
-// Is the class (or one it extends) named `name`? Cached per class and name.
+// Is the class (or one it extends) named `name`? Cached per class and name. `name` is always a
+// string literal here, so its address can stand for the text (no string is built per call).
 bool IsA(uintptr_t cls, const char* name) {
-    static std::map<std::pair<uintptr_t, std::string>, bool> cache;
-    auto key = std::make_pair(cls, std::string(name));
+    static std::map<std::pair<uintptr_t, uintptr_t>, bool> cache;
+    auto key = std::make_pair(cls, reinterpret_cast<uintptr_t>(name));
     if (auto found = cache.find(key); found != cache.end()) return found->second;
     bool result = false;
     for (uintptr_t c = cls; c && !result; c = game::SuperClass(c)) result = game::ObjectName(c) == name;
@@ -153,8 +152,8 @@ std::vector<uintptr_t> ReadFirstFields(uintptr_t array, uint32_t stride) {
 // 2. the NPC that lists the conversation's voice data among its own conversations;
 // 3. the NPC its spawner made;
 // 4. the spawner itself (its NPC isn't there), or the conversation itself (no speaker named).
-// `how` says which, for the log. `isPawn`: an NPC (1-3 can be one).
-uintptr_t FindSpeaker(uintptr_t dialog, const std::vector<uintptr_t>& npcs, std::string& how, bool& isPawn) {
+// `isPawn`: an NPC (1-3 can be one).
+uintptr_t FindSpeaker(uintptr_t dialog, const std::vector<uintptr_t>& npcs, bool& isPawn) {
     uintptr_t actor = 0, voice = 0, spawner = 0;
     isPawn = false;
     // Samuel's conversation is "attached" to his spawner: that's not where he stands, so a
@@ -164,7 +163,6 @@ uintptr_t FindSpeaker(uintptr_t dialog, const std::vector<uintptr_t>& npcs, std:
         attachedSpawner = IsA(game::ObjectClass(actor), "DishonoredSpawner");
     }
     if (actor && !attachedSpawner) {
-        how = "the actor it's attached to";
         isPawn = IsA(game::ObjectClass(actor), "DishonoredNPCPawn");
         return actor;
     }
@@ -172,43 +170,32 @@ uintptr_t FindSpeaker(uintptr_t dialog, const std::vector<uintptr_t>& npcs, std:
         for (uintptr_t npc : npcs) {
             for (uintptr_t oneShot : ReadFirstFields(npc + kPawnOneShots, 8)) {
                 if (oneShot != voice) continue;
-                how = "the NPC with its voice data";
                 isPawn = true;
                 return npc;
             }
         }
     }
     if (!game::ReadValue(dialog + kSpeakerSpawner, spawner) || !spawner) spawner = attachedSpawner ? actor : 0;
-    if (!spawner) {
-        how = "the conversation itself (no speaker found)";
-        return dialog;
-    }
+    if (!spawner) return dialog;
     if (std::vector<uintptr_t> pawns = ReadFirstFields(spawner + kSpawnedPawns, 4); !pawns.empty()) {
-        how = "the NPC its spawner made";
         isPawn = true;
         return pawns.front();
     }
-    how = "its spawner (no NPC found)";
     return spawner;
 }
 
 // The speakers of the conversations among `volumes`, found again at each scan (NPCs come and go).
 void FindSpeakers(std::vector<Volume>& volumes) {
-    std::vector<uintptr_t> npcs;
     bool any = std::any_of(volumes.begin(), volumes.end(), [](const Volume& v) { return v.dialog; });
     if (!any) return;
+    std::vector<uintptr_t> npcs;
     for (uintptr_t actor : g_actors) {
         if (uintptr_t cls = game::ObjectClass(actor); cls && IsA(cls, "DishonoredNPCPawn")) npcs.push_back(actor);
     }
     for (Volume& v : volumes) {
         if (!v.dialog) continue;
-        std::string how;
-        v.speaker = FindSpeaker(v.actor, npcs, how, v.speakerIsPawn);
+        v.speaker = FindSpeaker(v.actor, npcs, v.speakerIsPawn);
         v.speakerClass = game::ObjectClass(v.speaker);
-        if (how != v.speakerHow) {
-            LOG("Triggers: %s: speaker is %s (%s)", v.name.c_str(), how.c_str(), game::ObjectName(v.speaker).c_str());
-            v.speakerHow = how;
-        }
     }
 }
 
@@ -428,12 +415,6 @@ void Scan(uintptr_t pawn) {
         if (!BuildShape(v, v.shape)) continue;
         if (kismet::HasEvents(actor)) v.mapChange = kismet::MapChangeOf(actor, false);
         next.push_back(std::move(v));
-    }
-    if (newPawn) {
-        auto changes = std::count_if(next.begin(), next.end(), [](const Volume& v) { return v.mapChange.has_value(); });
-        LOG("Triggers: %zu volumes, triggers and interactables, %d of them lead to a map change", next.size(),
-            int(changes));
-        kismet::LogSummary();
     }
     FindSpeakers(next);
     g_volumes = std::move(next);

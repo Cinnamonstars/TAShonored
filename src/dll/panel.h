@@ -28,6 +28,7 @@ struct Options {
     bool positionNumbers = false;  // Pos / Vel x y z lines
     bool manaGraph = false;        // the 12-second mana history
     bool trailLegend = false;      // the trail color legend as a line (it's always a tooltip)
+    bool blinkAim = true;          // the blink aim indicator in the world (ring, line, distances)
     int tab = 0;                   // the tab shown last
 };
 const Options& Opts();

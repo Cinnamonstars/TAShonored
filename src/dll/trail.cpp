@@ -33,7 +33,7 @@ struct Point {
     bool startsSegment;   // don't connect to the previous point (teleport, load)
     // The camera, so a replay can show what you saw: where it was, where it looked
     // (Unreal rotation units, 65536 = 360 degrees; yaw isn't wrapped to one turn) and its
-    // horizontal FOV. fov 0 = not recorded (ghost files from before the camera was saved).
+    // horizontal FOV. fov 0 = the camera wasn't readable then.
     game::Vec3 camera;
     game::Rotator view;
     float fov;
@@ -76,7 +76,6 @@ struct Track {
     std::vector<Blink> blinks;
     std::string label;        // ghost files: the file name
     std::wstring file;        // the file it was loaded from or saved to ("" if none)
-    bool imported = false;
     float finishTime = -1.f;  // run time when the mission stats screen opened; < 0 = not completed
     int32_t mission = -1;     // the mission it was recorded in (game::CurrentMission); its ghosts folder
 
@@ -136,8 +135,7 @@ constexpr double kTrickWindow = 8.0;            // loading a save this soon afte
 constexpr float kBlinkStartRing = 12.0f;        // ring radius where a blink started
 constexpr float kBlinkEndRing = 24.0f;          // ring radius where it put you
 constexpr float kBlinkArrowHead = 40.0f;
-constexpr const char* kFileHeaderV1 = "TAShonored ghost v1";
-constexpr const char* kFileHeaderV2 = "TAShonored ghost v2";
+constexpr const char* kFileHeader = "TAShonored ghost v2";
 
 // Colors. A blink's takeoff and landing differ, so a route that crosses itself stays
 // readable. The ghost's blinks use the same two colors, fainter and thinner.
@@ -192,7 +190,6 @@ bool g_blinkMoving = false;       // a recorded blink has started and not arrive
 bool g_havePreviousFeet = false;
 game::Vec3 g_previousFeet{};
 Blink g_blink{};                  // the blink in progress
-game::Vec3 g_blinkOrigin{};       // the game's m_OriginalActorLocation when it started (for the log)
 
 // Display toggles and settings ([Trail] in settings.ini, read by LoadSettings, saved on change).
 std::atomic<bool> g_visible{true};
@@ -239,7 +236,7 @@ std::string FileName(const std::wstring& path) {
 bool WriteGhostFile(const std::wstring& path, const Track& track) {
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"w") || !f) return false;
-    fprintf(f, "%s\n", kFileHeaderV2);
+    fprintf(f, "%s\n", kFileHeader);
     for (const std::string& m : track.maps) fprintf(f, "map=%s\n", m.c_str());
     if (track.Completed()) fprintf(f, "finish=%.4f\n", track.finishTime);
     fprintf(f, "points=%zu\n# time x y z speed newSegment mapIndex camX camY camZ pitch yaw roll fov\n",
@@ -258,17 +255,13 @@ bool WriteGhostFile(const std::wstring& path, const Track& track) {
     return true;
 }
 
-// Reads v1 (single map) and v2 (multi-map) ghost files. With `headerOnly`, stops after the maps.
+// Reads a ghost file. With `headerOnly`, stops after the maps.
 bool ReadGhostFile(const std::wstring& path, Track& out, bool headerOnly) {
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"r") || !f) return false;
     out = Track{};
     char line[300];
-    bool v1 = false, ok = false;
-    if (fgets(line, sizeof(line), f)) {
-        v1 = strncmp(line, kFileHeaderV1, strlen(kFileHeaderV1)) == 0;
-        ok = v1 || strncmp(line, kFileHeaderV2, strlen(kFileHeaderV2)) == 0;
-    }
+    bool ok = fgets(line, sizeof(line), f) && strncmp(line, kFileHeader, strlen(kFileHeader)) == 0;
     while (ok && fgets(line, sizeof(line), f)) {
         if (strncmp(line, "map=", 4) == 0) {
             std::string m = line + 4;
@@ -300,15 +293,10 @@ bool ReadGhostFile(const std::wstring& path, Track& out, bool headerOnly) {
         int fields = sscanf_s(line, "%f %f %f %f %f %d %d %f %f %f %d %d %d %f", &p.time, &p.position.x,
                               &p.position.y, &p.position.z, &p.speed, &segment, &map, &p.camera.x, &p.camera.y,
                               &p.camera.z, &p.view.pitch, &p.view.yaw, &p.view.roll, &p.fov);
-        if (fields >= 6) {
+        if (fields == 14 && map >= 0 && size_t(map) < out.maps.size()) {
             p.startsSegment = segment != 0;
-            p.map = uint16_t(v1 || fields < 7 ? 0 : map);
-            if (fields < 14) {  // older file: no camera
-                p.camera = {};
-                p.view = {};
-                p.fov = 0.f;
-            }
-            if (p.map < out.maps.size()) out.points.push_back(p);
+            p.map = uint16_t(map);
+            out.points.push_back(p);
         }
     }
     fclose(f);
@@ -461,7 +449,6 @@ void Choose(int index) {
         }
         track->label = FileName(path);
         track->file = path;
-        track->imported = true;
         g_chosenFile = std::move(track);
         g_ghostMode = GhostMode::File;
     }
@@ -564,17 +551,6 @@ void CompleteMission() {
     LOG("%s, %zu blinks", text, g_current.blinks.size());
 }
 
-void LogBlink(const game::PlayerSnapshot& p) {
-    const Blink& b = g_blink;
-    float dx = b.end.x - b.start.x, dy = b.end.y - b.start.y, dz = b.end.z - b.start.z;
-    // Research: is the game's m_OriginalActorLocation (pawn center) the same start point we measured?
-    game::Vec3 startCenter{b.start.x, b.start.y, b.start.z + p.collisionHeight};
-    LOG("Blink %zu: %.0f units (horizontal %.0f, height %+.0f), %.3f s, %d steps; "
-        "m_OriginalActorLocation is %.0f units from our start",
-        g_current.blinks.size(), std::sqrt(dx * dx + dy * dy + dz * dz), std::sqrt(dx * dx + dy * dy), dz,
-        float(g_attemptTime) - b.time, p.blinkSteps, std::sqrt(DistanceSquared(startCenter, g_blinkOrigin)));
-}
-
 // Called every frame while recording.
 void TrackBlink(const game::PlayerSnapshot& p, uint16_t map) {
     game::Vec3 feet = p.Feet();
@@ -586,14 +562,12 @@ void TrackBlink(const game::PlayerSnapshot& p, uint16_t map) {
         // It starts where you stood last frame: by now the game may already have taken the first step.
         g_blinkMoving = true;
         g_blink = {g_previousFeet, {}, float(g_attemptTime), map};
-        g_blinkOrigin = p.blinkOrigin;
     }
     if (g_blinkMoving && !moving) {
         // Arrived. If the whole move fit in one frame, that's the same frame it started.
         g_blinkMoving = false;
         g_blink.end = feet;
         if (g_current.blinks.size() < kMaxBlinks) g_current.blinks.push_back(g_blink);
-        LogBlink(p);
     }
     g_blinkWasUnderway = underway;
     g_previousFeet = feet;
@@ -793,11 +767,8 @@ void Update(const game::PlayerSnapshot& p, const std::string& map, const Screens
     // Mission end. LiveSplit.Dishonored splits the moment the stats screen opens, so that's
     // where the attempt's time stops. The attempt is closed when the next mission starts
     // loading, and the next mission gets a new one.
-    if (screens.missionStats != g_statsWasOpen) {
-        LOG("Mission stats screen %s", screens.missionStats ? "opened" : "closed");
-        if (screens.missionStats && g_attemptRunning && !g_current.Completed()) CompleteMission();
-        g_statsWasOpen = screens.missionStats;
-    }
+    if (screens.missionStats && !g_statsWasOpen && g_attemptRunning && !g_current.Completed()) CompleteMission();
+    g_statsWasOpen = screens.missionStats;
     if (screens.loading && g_current.Completed()) StartAttempt("mission complete");
 
     static bool wasLoading = false;
@@ -896,36 +867,10 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const game::Vec3& viewer, 
     }
 }
 
-// Moves the *.ghost files in `from` into the mission folders (plus `sub`), by their start map.
-int MoveGhosts(const std::wstring& from, const wchar_t* sub) {
-    int moved = 0;
-    WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW((from + L"\\*.ghost").c_str(), &found);
-    if (search == INVALID_HANDLE_VALUE) return 0;
-    do {
-        std::wstring file = from + L"\\" + found.cFileName;
-        Track header;
-        if (!ReadGhostFile(file, header, true)) continue;
-        std::wstring dir = paths::GhostsDir(game::MissionOfMap(header.maps.front())) + sub;
-        if (paths::EnsureDir(dir) && MoveFileW(file.c_str(), (dir + L"\\" + found.cFileName).c_str())) ++moved;
-    } while (FindNextFileW(search, &found));
-    FindClose(search);
-    return moved;
-}
-
 void NewAttempt() { g_newAttemptRequested = true; }
 void StartFresh() { g_freshRequested = true; }
 void ExportGhost() { g_exportRequested = true; }
 void NextGhost() { g_nextGhostRequested = true; }
-void MoveOldFiles() {
-    // Ghosts from before the mission folders: ghosts\*.ghost and ghosts\best\*.ghost. Their start
-    // map decides the mission; hub maps (several missions) go to "Other".
-    std::wstring root = paths::DataDir() + L"\\ghosts";
-    int moved = MoveGhosts(root, L"") + MoveGhosts(root + L"\\best", L"\\best");
-    RemoveDirectoryW((root + L"\\best").c_str());  // only works if it's empty now
-    if (moved) LOG("Moved %d ghost files into mission folders", moved);
-}
-
 void LoadSettings() {
     g_visible = settings::GetBool(L"Trail", L"Show", true);
     g_showBlinks = settings::GetBool(L"Trail", L"ShowBlinks", true);
@@ -985,7 +930,6 @@ GhostInfo Ghost() {
     if (!g_ghost) return info;
     const Track& ghost = *g_ghost;
     info.present = !ghost.points.empty() && ghost.HasMap(g_lastMap);
-    info.imported = ghost.imported;
     info.complete = ghost.Completed();
     info.label = g_ghostLabel;
     info.seconds = ghost.Completed() ? ghost.finishTime : ghost.Seconds();

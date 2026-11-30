@@ -60,12 +60,12 @@ void ToggleReplay();
 // Arms a recording and loads the current mission's start save (slot 2 + mission).
 void RecordFromMissionStart();
 // The save a recording starts from, from its header: "DisMission1.sav", "none" (a map
-// transition) or "" (an older recording without the line). The file is from the Recordings() list.
+// transition) or "" (no save= line, or unreadable). The file is from the Recordings() list.
 std::string StartSaveOf(const std::string& file);
 void Stop();
 // Rewind: stops the recording (or replay) and replays it from its save, fast-forwarding up to
 // RewindSeconds() of game time before where you were, and pauses there, ready to take over. It
-// makes the game load that save itself (older recordings: the quicksave). [Replay] RewindSeconds,
+// makes the game load that save itself. [Replay] RewindSeconds,
 // default 2. From idle it rewinds the last recording from its end.
 void Rewind();
 float RewindSeconds();
@@ -114,7 +114,6 @@ struct ReplayStatus {
 ReplayStatus Status();
 
 void Tick();  // hotkey thread, every few ms: reads the file for a replay that was asked for
-void MoveOldFiles();  // once at startup: recordings from before the mission folders go into them
 
 // From determinism.cpp's frame hook (game thread):
 void OnLoadStart();

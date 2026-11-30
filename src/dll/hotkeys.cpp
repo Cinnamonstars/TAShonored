@@ -80,7 +80,7 @@ constexpr ActionInfo kActions[] = {
     {L"ImportGhost", L"", "Next ghost choice"},
     {L"RestartAttempt", L"", "New attempt"},
     {L"ToggleFixedStep", L"", "Fixed time step on / off"},
-    {L"ReseedTrace", L"", "Reseed random numbers now"},
+    {L"Reseed", L"", "Reseed random numbers now"},
     {L"RecordInputs", L"", "Record from the next load / stop"},
     {L"RecordMissionStart", L"", "Record from the mission start"},
     {L"ReplayInputs", L"", "Replay from the next load / stop"},
@@ -223,13 +223,9 @@ bool TickCapture(bool focused, bool ctrl, bool shift, bool alt) {
         g_captureWasDown[vk] = down;
         if (!pressed) continue;
 
-        if (vk == VK_ESCAPE) {
-            overlay::Toast("Key not changed");
-        } else {
+        if (vk != VK_ESCAPE) {  // Esc cancels; the Settings tab shows the key either way
             uint32_t key = uint32_t(vk) | (ctrl ? kCtrl : 0) | (shift ? kShift : 0) | (alt ? kAlt : 0);
             SetKey(size_t(action), key);
-            std::string message = std::string(kActions[action].description) + ": " + Label(Action(action));
-            overlay::Toast(message.c_str());
             LOG("Hotkey %ls set to %ls", kActions[action].name, KeyText(key).c_str());
         }
         // The key is still held: it mustn't fire an action when the capture ends.
@@ -254,7 +250,6 @@ void LoadSettings() {
         }
         g_keys[i] = key;
     }
-    LOG("Hotkeys loaded");
 }
 
 void Poll() {
@@ -316,7 +311,7 @@ void Poll() {
                 overlay::Toast("New attempt");
                 break;
             case Action::ToggleFixedStep: determinism::ToggleFixedStep(); break;
-            case Action::ReseedTrace: determinism::ReseedAndTrace(); break;
+            case Action::Reseed: determinism::ReseedNow(); break;
             case Action::RecordInputs: replay::ToggleRecord(); break;
             case Action::RecordMissionStart: replay::RecordFromMissionStart(); break;
             case Action::ReplayInputs: replay::ToggleReplay(); break;
@@ -350,7 +345,6 @@ std::vector<int> BoundVirtualKeys() {
 uint32_t Generation() { return g_generation; }
 
 void StartCapture(Action action) { g_capture = int(action); }
-void CancelCapture() { g_capture = -1; }
 int Capturing() { return g_capture; }
 
 void Clear(Action action) { SetKey(size_t(action), 0); }

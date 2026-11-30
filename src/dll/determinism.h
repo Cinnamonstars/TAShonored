@@ -1,16 +1,17 @@
 #pragma once
 #include <cstdint>
-#include <string>
 
-// Research tools for exact replays (roadmap step 1): the engine's fixed time step and its
-// random number generators. Dishonored 1.2 only. See docs/devlog.md, section 8.
+// What makes replays exact: the engine's fixed time step and its random number generators.
+// Dishonored 1.2 only. See docs/devlog.md, section 8.
 //
 // - Fixed time step: Unreal Engine 3 can give every frame exactly the same length
 //   (GUseFixedTimeStep / GFixedDeltaTime) instead of measuring it with the clock.
 //   We switch it on at runtime; time_control.cpp then paces, pauses and steps the frames.
 // - Random numbers: the game's rand() (from msvcr90.dll, one state per thread) and the
-//   engine's appSRand() (one global seed). We count the calls per frame, can reseed them,
-//   and write a per-frame trace so two runs can be compared.
+//   engine's appSRand() (one global seed). While loads are reseeded, each game-thread call site
+//   gets its own sequence, so one caller's one-frame wobble can't shift everyone else's numbers
+//   (devlog section 20), and rendering is kept in step with the game (OneFrameThreadLag off while
+//   the fixed step is on). The results are hashed so a replay can tell when they differ.
 namespace tas::determinism {
 
 bool Install();    // after MH_Initialize; false if this exe isn't supported
@@ -44,12 +45,11 @@ struct RngInfo {
     uint32_t srandCalls = 0;          // srand() calls seen since TAShonored was loaded
     uint32_t lastSrandSeed = 0;
     bool launchedWithFixedSeed = false;  // -FIXEDSEED on the command line
-    uint32_t seed = 0;                // what "reseed" uses ([Research] Seed)
 };
 RngInfo Rng();
-bool ReseedOnLoad();        // reseed when a load starts and when it ends (then trace, if WriteTraces)
+bool ReseedOnLoad();        // reseed when a load starts and when it ends
 void ToggleReseedOnLoad();
-void ReseedAndTrace();      // now (at the start of the next frame); traces only if WriteTraces
+void ReseedNow();           // at the start of the next frame
 
 // --- For input recording and replay (replay.cpp) ---
 // Locks fixed step, lockstep and reseed-on-load on (the panel can't change them) while true.
@@ -58,24 +58,7 @@ bool ControlsLocked();
 void SetFpsOverride(float fps);  // a replay's fps for the coming frames (0 = back to normal)
 uint32_t Seed();                 // what reseeding uses ([Research] Seed)
 void SetSeed(uint32_t seed);     // saved; not while inputs are recorded
-// How game-thread rand() calls get their numbers while loads are reseeded, so that one caller's
-// one-frame wobble can't shift everyone else's (devlog section 20): 0 = the game's one sequence,
-// 1 = NPC face animation apart, 2 = a sequence per call site, 3 = that plus appSRand's game-thread
-// calls per site and rendering in step with the game (OneFrameThreadLag off while the fixed step
-// is on; the default). A replay sets its recording's (facerand=1 / rand=persite /
-// srand=persite in the file), SetForcedForInputs(false) goes back to 3.
-void SetRandMode(int mode);
-int RandMode();
 uint32_t RandHash();  // hash of every game-thread rand() result since the last reseed (not the faces')
 bool LastLoadRng(uint32_t& calls, uint32_t& hash);  // the last load's random numbers (false if unknown)
-
-// --- Trace (research only; off unless [Research] WriteTraces) ---
-bool WriteTraces();
-void SetWriteTraces(bool on);  // saved
-bool Tracing();
-float TraceSeconds();       // game seconds traced so far
-float TraceLength();        // [Research] TraceSeconds
-void SetTraceLength(float seconds);  // saved
-std::string LastTraceFile();  // file name only (the folder is %LOCALAPPDATA%\TAShonored\traces)
 
 }  // namespace tas::determinism

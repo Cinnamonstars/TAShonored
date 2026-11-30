@@ -9,8 +9,7 @@
 //
 // The hooks hand each event to replay.cpp (which records it, or keeps it from the game), and
 // also watch the game's direct keyboard and cursor reads (GetKeyState / GetAsyncKeyState /
-// GetCursorPos), which a recording stores too. [Replay] InputLog=1 turns on the step 0 probe's
-// detailed logging.
+// GetCursorPos), which a recording stores too.
 namespace tas::input {
 
 bool Install();   // after MH_Initialize; false if this exe isn't supported

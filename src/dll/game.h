@@ -66,10 +66,6 @@ struct PlayerSnapshot {
     Vec3 blinkTarget{};        // where the blink will take you
     Vec3 blinkGround{};        // the ground below the target (where the game draws its marker)
     float blinkRange = 0.f;    // m_fBlinkDistanceMax
-    // m_OriginalActorLocation (pawn center): by its name, where the blink started. When the
-    // game sets it is unverified, so the trail only logs it next to its own measurement.
-    Vec3 blinkOrigin{};
-    int32_t blinkSteps = 0;    // m_nBlinkStepsTaken: the move happens in steps
 
     View view;
 

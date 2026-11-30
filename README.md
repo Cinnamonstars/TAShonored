@@ -50,7 +50,7 @@ trails and ghosts, position save/load, input recording with exact replays, and a
   - **Map changes:** the doors and conversations that change the map or end the mission are drawn
     in their own color (magenta), labeled with where they lead. A conversation's marker is at the
     feet of the person you talk to (e.g. Samuel at the end of a mission).
-  - Blink aim distance and height.
+  - Blink aim distance and height (the indicator can be turned off in Settings > Practice).
 - **Milestone 5 (in testing):** input recording and replay.
   - Record your inputs from a save load, then replay them from the same save. The game runs on a
     fixed time step with reseeded random numbers, so replays repeat the run exactly. Checkpoints

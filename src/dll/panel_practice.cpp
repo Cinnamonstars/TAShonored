@@ -11,7 +11,6 @@
 
 #include "game.h"
 #include "noblind.h"
-#include "overlay.h"
 #include "panel.h"
 #include "pickups.h"
 #include "practice.h"
@@ -219,10 +218,7 @@ void DrawPracticeTools(bool interactive) {
         ImGui::SetTooltip("Trigger volumes (yellow) and triggers (orange); faint = switched off.\n"
                           "Invisible walls, pain/water and streaming volumes: Settings > Practice");
     }
-    if (ImGui::Button(("New attempt" + KeyHint(Action::RestartAttempt) + "##new").c_str())) {
-        trail::NewAttempt();
-        overlay::Toast("New attempt");
-    }
+    if (ImGui::Button(("New attempt" + KeyHint(Action::RestartAttempt) + "##new").c_str())) trail::NewAttempt();
     ImGui::SameLine();
     if (ImGui::Button(("Export last attempt" + KeyHint(Action::ExportGhost) + "##export").c_str())) {
         trail::ExportGhost();

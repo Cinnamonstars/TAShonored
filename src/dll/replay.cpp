@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <iterator>  // std::next
 #include <map>
 #include <memory>
@@ -77,6 +76,11 @@ const char* const kEventNames[] = {"Pressed", "Released", "Repeat", "DoubleClick
 
 const char* EventName(int32_t event) { return event >= 0 && event < 5 ? kEventNames[event] : "?"; }
 
+// A keyboard or mouse button event (`event`: 0 Pressed, 1 Released) as the engine delivers it.
+Event KeyEvent(int32_t name, int32_t nameNumber, int32_t event) {
+    return Event{'K', 0, name, nameNumber, event, 1.0f, 0.0f, 0.0f, 0, 0};
+}
+
 std::string Lower(std::string s) {
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -104,14 +108,17 @@ std::unordered_map<int32_t, bool> g_ourKeyCache;  // game thread only
 uint32_t g_ourKeyCacheGeneration = 0;            // hotkeys::Generation() the cache was built for
 
 bool IsOurKey(int32_t nameIndex) {
-    std::string name = Lower(game::NameText(nameIndex));
-    if (overlay::InteractModeOn() && name == Lower(UnrealKeyName(overlay::ClickButtonVk()))) return true;
+    if (overlay::InteractModeOn() &&
+        Lower(game::NameText(nameIndex)) == Lower(UnrealKeyName(overlay::ClickButtonVk()))) {
+        return true;
+    }
     if (uint32_t generation = hotkeys::Generation(); generation != g_ourKeyCacheGeneration) {
         g_ourKeyCache.clear();  // a key was rebound in the Settings tab
         g_ourKeyCacheGeneration = generation;
     }
     auto cached = g_ourKeyCache.find(nameIndex);
     if (cached != g_ourKeyCache.end()) return cached->second;
+    std::string name = Lower(game::NameText(nameIndex));
     bool ours = false;
     for (int vk : hotkeys::BoundVirtualKeys()) {
         if (!name.empty() && Lower(UnrealKeyName(vk)) == name) ours = true;
@@ -143,7 +150,8 @@ uint32_t InputSettingsHash() {
 std::mutex g_statusLock;
 ReplayStatus g_status;
 
-void SetStatus(const std::function<void(ReplayStatus&)>& change) {
+template <class Change>
+void SetStatus(Change change) {
     std::lock_guard lock(g_statusLock);
     change(g_status);
 }
@@ -164,8 +172,8 @@ std::string TimeName(const SYSTEMTIME& t, const std::string& suffix) {
 // At frame 0: was it really a save load? A map transition leaves the slot at the last autosave.
 // It was a save load if that slot's file is the last save the game read through Steam, during the
 // load or up to 10 s before it (measured: a quickload reads DisQuickSave.sav 0.15 s before the
-// loading screen; a map transition reads none). The first test, "a new player pawn", never worked:
-// every recording until 2026-11-30 said save=none (the new pawn probably reuses the old address).
+// loading screen; a map transition reads none). A new player pawn didn't tell them apart (the new
+// pawn probably reuses the old one's address).
 struct StartSave {
     int slot = -1;
     std::string file;  // "DisMission1.sav"
@@ -395,13 +403,11 @@ void WriteHeader(const SYSTEMTIME& t) {
     } else {
         fprintf(g_file, "save=none\n");  // a map transition: there's no save to load
     }
-    int randMode = determinism::RandMode();
-    fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d%s\n", determinism::EffectiveFps(),
-            determinism::FollowCap() ? 1 : 0, determinism::Seed(), determinism::LockstepClock() ? 1 : 0,
-            randMode == 3   ? " rand=persite srand=persite threadlag=0"
-            : randMode == 2 ? " rand=persite"
-            : randMode == 1 ? " facerand=1"
-                            : "");
+    // rand=/srand=/threadlag= say how random numbers were handed out (determinism.cpp); replays
+    // don't read them.
+    fprintf(g_file, "fps=%.9g followcap=%d seed=%u lockstep=%d rand=persite srand=persite threadlag=0\n",
+            determinism::EffectiveFps(), determinism::FollowCap() ? 1 : 0, determinism::Seed(),
+            determinism::LockstepClock() ? 1 : 0);
     fprintf(g_file, "settings=%08X\n", InputSettingsHash());
     fprintf(g_file,
             "# Lines: \"<frame> <event> | <event> ...\" are the inputs the game received during that frame:\n"
@@ -498,7 +504,6 @@ void StartRecording() {
     SetStatus([](ReplayStatus& s) { s.takeOverFrame = -1; });  // not a branch
     g_mode = Mode::Recording;
     LOG("Recording started: %s (map %s)", name.c_str(), game::LevelName().c_str());
-    overlay::Toast("Recording");
 }
 
 void OnFrameRecording() {
@@ -544,7 +549,7 @@ struct LoadMark {
 struct Recording {
     std::wstring path;
     std::string file, map;  // file = the name part of path
-    int32_t mission = -1;   // 0 = Dishonored ... 8; -1 = not in the file (older recordings) or unknown
+    int32_t mission = -1;   // 0 = Dishonored ... 8; -1 = unknown
     int32_t saveSlot = -1;  // the save it starts from (save= line); -1 = none or not in the file
     std::string saveFile;
     uint64_t saveHash = 0;
@@ -555,9 +560,6 @@ struct Recording {
     uint32_t loadCalls = 0, loadHash = 0;
     float fps = 0.0f;
     uint32_t seed = 0, settings = 0;
-    // How random numbers were handed out (determinism::SetRandMode, devlog section 20), from the
-    // fps= line: srand=persite = 3, rand=persite = 2, facerand=1 = 1, none (older recordings) = 0.
-    int randMode = 0;
     uint32_t frames = 0;
     std::vector<std::vector<Event>> events;  // [frame]
     std::vector<std::pair<uint32_t, std::vector<std::pair<int, short>>>> keys;  // changes, by frame
@@ -805,13 +807,6 @@ std::shared_ptr<Recording> LoadRecording(const std::wstring& path, std::string& 
         } else if (line.rfind("fps=", 0) == 0) {
             sscanf_s(line.c_str() + 4, "%f", &rec->fps);
             if (const char* seed = std::strstr(line.c_str(), "seed=")) rec->seed = uint32_t(std::strtoul(seed + 5, nullptr, 10));
-            if (std::strstr(line.c_str(), " srand=persite")) {
-                rec->randMode = 3;
-            } else if (std::strstr(line.c_str(), " rand=persite")) {
-                rec->randMode = 2;
-            } else if (std::strstr(line.c_str(), " facerand=1")) {
-                rec->randMode = 1;
-            }
         } else if (line.rfind("settings=", 0) == 0) {
             rec->settings = uint32_t(std::strtoul(line.c_str() + 9, nullptr, 16));
         } else if (line.rfind("end=", 0) == 0) {
@@ -950,7 +945,6 @@ constexpr uint32_t kDuplicatePressFrames = 5;
 // Fast-forward to a frame, then pause (a rewind, or the panel's "pause at frame").
 std::atomic<int32_t> g_pendingPauseAt{-1};  // for the armed replay; StartReplay takes it
 int32_t g_pauseAt = -1;                     // game thread: the running replay's target (-1 = none)
-double g_fastForwardStart = 0.0;            // real time the fast-forward started, for the log
 bool g_fastForwardHeld = false;  // game thread: fast-forward is off for a conversation or the stats screen
 std::atomic<bool> g_pauseAtOn{false};       // the panel's checkbox and frame
 std::atomic<int32_t> g_pauseAtFrame{0};
@@ -999,11 +993,9 @@ void StopFastForward() {
 // The replay got to the frame it was fast-forwarding to: pause there (at the start of the next
 // frame, so this one is the frame the panel shows and a take over starts right after it).
 void ReachedPauseAt() {
-    double took = timectl::RealSeconds() - g_fastForwardStart;
     StopFastForward();
     timectl::Pause();
-    LOG("Fast-forward reached frame %u in %.1f s (%.0f frames per second); paused", g_frame, took,
-        (g_frame + 1) / std::max(took, 0.001));
+    LOG("Fast-forward reached frame %u; paused", g_frame);
     char toast[96];
     snprintf(toast, sizeof(toast), "Paused at frame %u: take over, step or watch", g_frame);
     overlay::Toast(toast);
@@ -1023,13 +1015,13 @@ void ReconcileHeldKeys(const Recording& rec, const char* when) {
     std::string released, pressed;
     for (const auto& key : g_heldKeys) {
         if (down.count(key)) continue;  // held in the game and by you: nothing to do
-        g_inputQueue.push_back(Event{'K', 0, key.first, key.second, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+        g_inputQueue.push_back(KeyEvent(key.first, key.second, 1));
         released += " " + game::NameText(key.first);
     }
     uint32_t now = determinism::FrameCounter();
     for (const auto& key : down) {
         if (g_heldKeys.count(key)) continue;
-        g_inputQueue.push_back(Event{'K', 0, key.first, key.second, 0, 1.0f, 0.0f, 0.0f, 0, 0});
+        g_inputQueue.push_back(KeyEvent(key.first, key.second, 0));
         g_syntheticPresses[key] = now;
         pressed += " " + game::NameText(key.first);
     }
@@ -1150,17 +1142,12 @@ void StartReplay() {
         warning = "your input settings (binds, sensitivity) changed since the recording";
     } else if (rec.seed != determinism::Seed()) {
         warning = "[Research] Seed differs from the recording's";
-    } else if (rec.randMode < 3) {
-        // Its branches keep that mode too, since their first part was made under it.
-        warning = "an older recording (random numbers mode " + std::to_string(rec.randMode) +
-                  "): it and its branches drift more. A new recording replays best";
     }
     if (!warning.empty()) LOG("Replay warning: %s", warning.c_str());
     // Fast-forward to a frame (a rewind, or the panel's "pause at frame")?
     g_pauseAt = std::min(g_pendingPauseAt.exchange(-1), int32_t(rec.frames) - 1);
     if (g_pauseAt >= 0) {
         timectl::SetFastForward(true);
-        g_fastForwardStart = timectl::RealSeconds();
         LOG("Replay: fast-forwarding to frame %d", g_pauseAt);
     }
     int32_t pauseAt = g_pauseAt;
@@ -1185,9 +1172,8 @@ void StartReplay() {
         LOG("Replay: can't write its own recording, so it can't be taken over");
     }
     g_mode = Mode::Replaying;
-    LOG("Replay started: %s (%u frames, map %s%s)", rec.file.c_str(), rec.frames, rec.map.c_str(),
-        rec.loads.empty() ? "" : (", " + std::to_string(rec.loads.size()) + " loading screens").c_str());
-    overlay::Toast("Replaying");
+    LOG("Replay started: %s (%u frames, map %s, %zu loading screens)", rec.file.c_str(), rec.frames,
+        rec.map.c_str(), rec.loads.size());
 }
 
 // Compares the game's state at the start of a frame (`p`) with the recording's checkpoint.
@@ -1377,16 +1363,13 @@ void ReplayLoadStart() {
     // long as the disk takes, so the loading screen can start a few frames off from the
     // recording's: later (OnFrameReplaying waits for it), or earlier, which is fine too if the
     // recording's next loading screen is at most kLoadWaitFrames frames ahead.
-    uint32_t early = 0;
-    if (rec && g_replayStarted && g_loadIndex < rec->loads.size() && rec->loads[g_loadIndex].frame > next &&
-        rec->loads[g_loadIndex].frame - next <= kLoadWaitFrames) {
-        early = rec->loads[g_loadIndex].frame - next;
-    }
-    if (!rec || !g_replayStarted || g_loadIndex >= rec->loads.size() || (rec->loads[g_loadIndex].frame != next && !early)) {
+    if (!rec || !g_replayStarted || g_loadIndex >= rec->loads.size() || rec->loads[g_loadIndex].frame < next ||
+        rec->loads[g_loadIndex].frame - next > kLoadWaitFrames) {
         FinishReplay("a loading screen started where the recording has none");
         return;
     }
     const LoadMark& mark = rec->loads[g_loadIndex];
+    uint32_t early = mark.frame - next;
     if (g_loadWaitFrames) LOG("Replay: the loading screen came %u frames later than in the recording", g_loadWaitFrames);
     g_waitingForLoad = false;
     g_loadWaitFrames = 0;
@@ -1467,14 +1450,6 @@ bool ArmReplay(const std::shared_ptr<Recording>& rec, int32_t pauseAt) {
         return false;
     }
     determinism::SetForcedForInputs(true);
-    // Random numbers are handed out the way they were when it was recorded.
-    determinism::SetRandMode(rec->randMode);
-    if (rec->randMode < 3) {
-        LOG("Replay: an older recording, random numbers handed out as then (%s)",
-            rec->randMode == 2   ? "a sequence per rand() call site; appSRand shared, rendering may lag a frame"
-            : rec->randMode == 1 ? "faces apart, everyone else shares one sequence"
-                                 : "one sequence for everyone");
-    }
     // The load runs at the recording's fps too, like it did when it was recorded.
     determinism::SetFpsOverride(rec->fps > 0.0f ? rec->fps : 0.0f);
     g_stopRequested = false;
@@ -1504,13 +1479,11 @@ bool SendLoad(int32_t slot) {
     }
     g_loadSlot = slot;
     g_quickloadKey = name;
-    LOG("Load: sending GBA_QuickLoad for slot %d (%s)", slot, savefiles::SlotFile(slot).c_str());
     return true;
 }
 
 // Gets the recording's save ready to load from its slot. Returns why loading the slot now
-// wouldn't give the recording's start, or "" if it would (or it can't tell: older recordings have
-// no save line and start from the quicksave).
+// wouldn't give the recording's start, or "" if it would.
 // If the slot holds another save now (overwritten, or someone else's recording), the copy kept
 // next to the recording is served to the game for this one load instead (savefiles::Serve): the
 // game reads it through Steam, from memory, and the slot's file is never touched. The served copy
@@ -1518,7 +1491,7 @@ bool SendLoad(int32_t slot) {
 std::string PrepareSave(const Recording& rec) {
     savefiles::StopServing("another replay");
     if (rec.fromTransition) return "it starts at a map transition, not a save";
-    if (!rec.saveHash) return {};
+    if (!rec.saveHash) return "it has no save= line";
     std::vector<uint8_t> bytes;
     bool readable = savefiles::ReadSlot(rec.saveSlot, bytes);
     if (readable && savefiles::Hash(bytes) == rec.saveHash) return {};
@@ -1623,11 +1596,10 @@ void TickRewind() {
     if (!ArmReplay(rec, int32_t(target))) return;
     LOG("Rewind: %s, from frame %u back %.2f s to frame %u", rec->file.c_str(), from, g_rewindSeconds.load(), target);
     char toast[160];
-    // The save it starts from (older recordings: the quicksave).
     if (std::string problem = PrepareSave(*rec); !problem.empty()) {
         LOG("Rewind: not loading: %s", problem.c_str());
         snprintf(toast, sizeof(toast), "Rewind to frame %u armed, load its save yourself: %s", target, problem.c_str());
-    } else if (SendLoad(rec->saveSlot >= 0 ? rec->saveSlot : 13)) {
+    } else if (SendLoad(rec->saveSlot)) {
         timectl::SetFastForward(true);
         g_rewindLoadDeadline = timectl::RealSeconds() + 10.0;
         snprintf(toast, sizeof(toast), "Rewinding to frame %u", target);
@@ -1652,7 +1624,6 @@ void ToggleRecord() {
     if (g_mode.compare_exchange_strong(expected, Mode::ArmedRecord)) {
         // Lock the conditions right away, so the load itself already runs under them.
         determinism::SetForcedForInputs(true);
-        determinism::SetRandMode(3);
         g_stopRequested = false;
         LOG("Recording armed: waiting for a load");
         overlay::Toast("Recording armed: load a save");
@@ -1664,13 +1635,15 @@ void ToggleRecord() {
 void ToggleReplay() { g_replayRequested = true; }
 void RecordFromMissionStart() { g_missionStartRequested = true; }
 
+// The full path of a file from the Recordings() list.
+static std::wstring ListedPath(const std::string& file) {
+    std::lock_guard lock(g_listLock);
+    return g_listDir + L"\\" + Widen(file);
+}
+
 std::string StartSaveOf(const std::string& file) {
     // The panel asks every frame: read each file's header once.
-    std::wstring path;
-    {
-        std::lock_guard listLock(g_listLock);
-        path = g_listDir + L"\\" + Widen(file);
-    }
+    std::wstring path = ListedPath(file);
     static std::mutex lock;
     static std::unordered_map<std::wstring, std::string> known;
     std::lock_guard guard(lock);
@@ -1705,7 +1678,6 @@ void TakeOver() {
         return;
     }
     g_takeOverRequested = true;
-    overlay::Toast("Taking over at the next frame");
 }
 
 void Rewind() { g_rewindRequested = true; }
@@ -1722,11 +1694,7 @@ void SetPauseAtFrame(int32_t frame) { g_pauseAtFrame = std::max(frame, 0); }
 uint32_t FramesIn(const std::string& file) {
     // The panel asks every frame, so known lengths are kept. A finished recording ends with
     // "end=<frames>" and a "# stopped" line; read just the file's last bytes.
-    std::wstring path;
-    {
-        std::lock_guard listLock(g_listLock);
-        path = g_listDir + L"\\" + Widen(file);
-    }
+    std::wstring path = ListedPath(file);
     static std::mutex lock;
     static std::unordered_map<std::wstring, uint32_t> known;
     std::lock_guard guard(lock);
@@ -1791,37 +1759,6 @@ ReplayStatus Status() {
     return g_status;
 }
 
-void MoveOldFiles() {
-    // Recordings made before the mission folders sit directly in replays\. Each goes to the folder
-    // of its map= line (and mission= line, which older files don't have; then the map decides,
-    // and hub maps go to "Other").
-    std::wstring root = paths::DataFile(L"replays");
-    WIN32_FIND_DATAW found;
-    HANDLE search = FindFirstFileW((root + L"\\*.tasinputs").c_str(), &found);
-    if (search == INVALID_HANDLE_VALUE) return;
-    int moved = 0;
-    do {
-        std::wstring from = root + L"\\" + found.cFileName;
-        std::string map;
-        int32_t mission = -1;
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, from.c_str(), L"r") || !f) continue;
-        char line[256];
-        for (int i = 0; i < 20 && fgets(line, sizeof(line), f); ++i) {  // the header is at the top
-            line[strcspn(line, "\r\n")] = 0;
-            if (std::strncmp(line, "map=", 4) == 0) map = line + 4;
-            if (std::strncmp(line, "mission=", 8) == 0) mission = int32_t(std::strtol(line + 8, nullptr, 10));
-        }
-        fclose(f);
-        if (map.empty()) continue;
-        if (mission < 0) mission = game::MissionOfMap(map);
-        std::wstring dir = paths::RecordingsDir(mission, map);
-        if (paths::EnsureDir(dir) && MoveFileW(from.c_str(), (dir + L"\\" + found.cFileName).c_str())) ++moved;
-    } while (FindNextFileW(search, &found));
-    FindClose(search);
-    if (moved) LOG("Moved %d recordings into mission and map folders", moved);
-}
-
 void Tick() {
     if (g_takeOverAtEnd.load() < 0) {  // first call: the settings' starting values
         g_rewindSeconds = std::clamp(settings::GetFloat(L"Replay", L"RewindSeconds", 2.0f), 0.0f, 3600.0f);
@@ -1871,9 +1808,9 @@ void Tick() {
     }
     if (mode != Mode::Idle) return;  // recording: finish that first
 
+    ScanRecordings();
     std::wstring file;
     {
-        ScanRecordings();
         std::lock_guard lock(g_listLock);
         if (g_selected >= 0 && g_selected < int(g_list.size())) file = g_listDir + L"\\" + Widen(g_list[g_selected]);
     }
@@ -1889,21 +1826,17 @@ void Tick() {
         return;
     }
     if (!ArmReplay(rec, g_pauseAtOn ? g_pauseAtFrame.load() : -1)) return;
-    // A recording that knows its save loads it by itself, if the slot still holds that save.
-    if (rec->saveSlot >= 0 || rec->fromTransition) {
-        std::string problem = PrepareSave(*rec);
-        if (problem.empty() && SendLoad(rec->saveSlot)) {
-            if (timectl::IsPaused()) timectl::TogglePause();  // the game thread sends the load
-            bool copy = savefiles::ServedSlot() >= 0;
-            overlay::Toast(("Replay: loading " + rec->saveFile + (copy ? " (the recording's copy)" : "")).c_str());
-            return;
-        }
-        savefiles::StopServing("the load wasn't sent");
-        LOG("Replay: not loading by itself: %s", problem.c_str());
-        overlay::Toast(("Replay armed, load its save yourself: " + problem).c_str());
+    // The replay loads its save by itself, if the slot still holds that save (or its copy does).
+    std::string problem = PrepareSave(*rec);
+    if (problem.empty() && SendLoad(rec->saveSlot)) {
+        if (timectl::IsPaused()) timectl::TogglePause();  // the game thread sends the load
+        bool copy = savefiles::ServedSlot() >= 0;
+        overlay::Toast(("Replay: loading " + rec->saveFile + (copy ? " (the recording's copy)" : "")).c_str());
         return;
     }
-    overlay::Toast("Replay armed: load the save it was recorded from");
+    savefiles::StopServing("the load wasn't sent");
+    LOG("Replay: not loading by itself: %s", problem.c_str());
+    overlay::Toast(("Replay armed, load its save yourself: " + problem).c_str());
 }
 
 void OnLoadStart() {
@@ -1999,22 +1932,19 @@ void OnClientTick() {
         }
     } else if (int32_t key = g_quickloadKey.exchange(-1); key >= 0) {
         waitingForMenu = false;
-        LOG("Load: GBA_QuickLoad sent (slot %d)", g_loadSlot.load());
         int32_t slot = g_loadSlot;
         std::wstring previous;
         bool rebound = slot != 13 &&
                        game::SetBindingCommand("GBA_QuickLoad", L"Dis_Load " + std::to_wstring(slot), &previous);
         if (slot == 13 || rebound) {
-            input::Inject(Event{'K', 0, key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0});
-            input::Inject(Event{'K', 0, key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0});
+            input::Inject(KeyEvent(key, 0, 0));
+            input::Inject(KeyEvent(key, 0, 1));
+            LOG("Load: sent \"Dis_Load %d\" (%s)", slot, savefiles::SlotFile(slot).c_str());
         } else {
             LOG("Load: couldn't point GBA_QuickLoad at slot %d", slot);
             overlay::Toast("Couldn't load the save (see log)");
         }
-        if (rebound) {
-            game::SetBindingCommand("GBA_QuickLoad", previous, nullptr);
-            LOG("Load: sent \"Dis_Load %d\"; GBA_QuickLoad is back to \"%ls\"", slot, previous.c_str());
-        }
+        if (rebound) game::SetBindingCommand("GBA_QuickLoad", previous, nullptr);
     }
     if (g_mode != Mode::Replaying || !g_playing || !g_replayStarted) return;
     if (g_replayInLoad) {
@@ -2033,8 +1963,7 @@ void OnClientTick() {
         uint32_t now = determinism::FrameCounter();
         if (mark.key >= 0 && now - g_lastLoadKeyFrame >= kLoadKeyEveryFrames) {
             g_lastLoadKeyFrame = now;
-            Event press{'K', 0, mark.key, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0};
-            Event release{'K', 0, mark.key, 0, 1, 1.0f, 0.0f, 0.0f, 0, 0};
+            Event press = KeyEvent(mark.key, 0, 0), release = KeyEvent(mark.key, 0, 1);
             if (g_loadKeyDown) input::Inject(release);
             input::Inject(press);
             if (mark.keyHeld) {

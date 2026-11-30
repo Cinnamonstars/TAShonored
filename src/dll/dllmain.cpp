@@ -36,8 +36,6 @@ DWORD WINAPI MainThread(LPVOID) {
     tas::pickups::LoadSettings();
     tas::triggers::LoadSettings();
     tas::game::Init();
-    tas::replay::MoveOldFiles();  // files from before the mission folders
-    tas::trail::MoveOldFiles();
 
     if (MH_Initialize() != MH_OK) {
         LOG("MH_Initialize failed, unloading");
@@ -53,9 +51,9 @@ DWORD WINAPI MainThread(LPVOID) {
 
     tas::timectl::Install();  // optional: the overlay still works if this fails
     tas::noblind::Install();  // optional, 1.2 only
-    tas::savefiles::Install();  // optional: lets the trail tell resets from save/load tricks
-    tas::determinism::Install();  // optional, 1.2 only: fixed time step and RNG research
-    tas::input::Install();        // optional, 1.2 only: the viewport client's input (probe for now)
+    tas::savefiles::Install();  // optional, 1.2 only: lets the trail tell resets from save/load tricks
+    tas::determinism::Install();  // optional, 1.2 only: fixed time step and random numbers
+    tas::input::Install();        // optional, 1.2 only: input recording and replay
 
     // This thread handles hotkeys from here on. It's independent of the game's
     // frames, so hotkeys keep working while the game is paused.

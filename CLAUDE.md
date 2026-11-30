@@ -11,12 +11,12 @@ live in `CLAUDE.local.md` (not committed).
 - The loader injects a copy (`%LOCALAPPDATA%\TAShonored\bin\TAShonored-<ticks>.dll`), so rebuilding
   works while the game runs. A link error "cannot open file" on the loader exe means a loader window is still open.
 - Runtime files live in `%LOCALAPPDATA%\TAShonored\`: `TAShonored.log`, `layout.ini` (ImGui window
-  positions), `settings.ini`, `ghosts\<mission>\` (best runs in its `best\`),
-  `replays\<mission>\<map>\` (input recordings) and `traces\`. Mission folders are named
+  positions), `settings.ini`, `ghosts\<mission>\` (best runs in its `best\`)
+  and `replays\<mission>\<map>\` (input recordings). Mission folders are named
   "<1-9> <menu name>" or "Other" (`paths::MissionFolder`); `game::CurrentMission()` picks the
   mission: the map's own mission (table in game.cpp), and for hub maps (L_Pub_*, the Outsider's
   dream) the game's number + 1, since an intermission belongs to the next mission like LiveSplit's
-  splits. Files from before the folders are moved once at startup (`MoveOldFiles`).
+  splits.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ live in `CLAUDE.local.md` (not committed).
   in [Panel] Tab (ImGui doesn't persist it). The tabs are in `panel_practice.cpp` (readouts, mana
   bar/graph, position, attempt, ghost list, trail/no-blind toggles), `panel_tas.cpp` (recording,
   replay, "Engine timing" header) and `panel_settings.cpp` (hotkeys, [Panel] display switches
-  ShowPositionNumbers/ShowManaGraph/ShowTrailLegend, other settings, developer readouts).
+  ShowPositionNumbers/ShowManaGraph/ShowTrailLegend/ShowBlinkAim, other settings, developer readouts).
   `panel.h` has the shared colors, KeyHint and Options. The panel gets no keyboard, so number
   settings are sliders that apply when let go (each change writes settings.ini).
 - `src/dll/time_control.cpp`: hooks QPC/timeGetTime/GetTickCount and returns a rebased virtual
@@ -53,12 +53,13 @@ live in `CLAUDE.local.md` (not committed).
   one naming more held modifiers wins; empty or "None" = no key). Defaults: Insert panel, Ctrl+Insert interact, PgUp/PgDn
   speed, Home 100%, End pause, Delete step (hold = repeat), F7/F8 save/load position, Ctrl+End
   unload. ToggleTrail, ToggleNoBlind, ExportGhost, ImportGhost (next ghost choice),
-  RestartAttempt, ToggleFixedStep, ReseedTrace, RecordInputs, ReplayInputs, StopInputs and
+  RestartAttempt, ToggleFixedStep, Reseed, RecordInputs, ReplayInputs, StopInputs and
   TakeOver have no key by default (they're panel buttons), but can be bound.
 - `src/dll/settings.cpp`: settings.ini access. Missing keys are written with their defaults.
   Set* functions write a value at once (WritePrivateProfileStringW; the line's `; comment` is
   lost). Modules apply settings live and save them: trail toggles, no-blind darkness, rewind
-  seconds, take over at end, fixed step fps/follow cap/lockstep/seed, traces, click button.
+  seconds, take over at end, fixed step fps/follow cap/lockstep/seed, click button, blink aim
+  indicator.
 - `src/dll/world_draw.cpp`: projection from the camera POV (FRotationMatrix axes, horizontal FOV),
   near-plane clipping, ground circles.
 - `src/dll/trail.cpp`: render-thread-only. An attempt is a whole mission run (60 Hz, up to
@@ -92,15 +93,15 @@ live in `CLAUDE.local.md` (not committed).
     [Trail] Show / ShowBlinks.
   - Entering a map shows a split against the ghost's n-th entry into the same map.
   - The ghost is drawn per map; the ghost dot is at the same run time.
-  - Ghost files: `*.ghost`, text v2 with `map=` lines and per-point map indices (v1 still
-    readable). Optional additions that older builds skip: `finish=`, camera columns on point lines
-    (cam xyz, pitch/yaw/roll raw, fov; for future replays), `blink=` lines. Only segments within
+  - Ghost files: `*.ghost`, text v2: `map=` lines, an optional `finish=`, point lines with a map
+    index and camera columns (cam xyz, pitch/yaw/roll raw, fov; for future replays), `blink=`
+    lines. Readers skip unknown lines and extra columns. Only segments within
     80 m are drawn. Export writes the run just completed (on the stats screen), else the last
     finished attempt, else the current one.
   - The hotkey thread only sets atomic request flags.
-- `src/dll/savefiles.cpp`: CreateFileW/A hooks that note `Dis*.sav` reads and writes. Saves live in
+- `src/dll/savefiles.cpp`: the game's `Dis*.sav` reads and writes. Saves live in
   Steam Cloud's folder (`userdata\<id>\205100\remote\`, Steam's manifest `remotecache.vdf` has each
-  file's size and SHA). The game's reads never show up there: it goes through Steam's
+  file's size and SHA). The game never opens them itself (CreateFile hooks saw nothing): it goes through Steam's
   ISteamRemoteStorage (v006; pointer at exe 0x13C910C), and Steam opens the files (devlog
   section 21). Its save reader (0x459DBC) calls vtable slots 6 FileExists, 8 GetFileSize, 1 FileRead
   (the writer 0x45A30A: slot 0 FileWrite). All four are hooked (thiscall = `__fastcall` with an
@@ -149,7 +150,7 @@ live in `CLAUDE.local.md` (not committed).
   - Drawn magenta with "-> <map>"; faint with "(event off)" when every event is off (bEnabled)
     or used up (MaxTriggerCount).
 - `src/dll/overlay.cpp` skips all world drawing while `timectl::FastForward()` is on, with a
-  FAST-FORWARD banner (devlog section 17). `SetFastForward(false)` logs the frames per second.
+  FAST-FORWARD banner (devlog section 17).
 - `src/dll/noblind.cpp`: naked-asm MinHook detour at 0x6C5C0A that caps the fade overlay alpha
   [ebp-58h]. It runs after the game's own fade logic, unlike the CE table (see devlog section 5).
 - `src/dll/determinism.cpp`: research tools, 1.2 only. Hooks appUpdateTimeAndHandleMaxTickRate
@@ -166,33 +167,29 @@ live in `CLAUDE.local.md` (not committed).
   is an NPC face job a frame early. Measured in every trace pair: the first drift is always one of
   13 rand call sites in 0x9532A0, 0x94ED90 (via appFrand 0x401090, found one stack level up),
   0x93CA80 and 0x93CC70; more rarely others (0x961333, 0xB79064). So while reseed-on-load is on,
-  `SetRandMode` 2 gives every call site its own sequence (same LCG as msvcr90, keyed by
+  every game-thread rand() call site gets its own sequence (same LCG as msvcr90, keyed by
   return address, plus the caller for 8 helpers such as appFrand 0x40109A; reset at each reseed);
-  the face sites stay out of the rand hash (devlog section 20). Mode 3 (default) adds: appSRand
+  the face sites stay out of the rand hash (devlog section 20). Also: appSRand
   (0x4010F0, hooked; one GSRandSeed shared by all threads) per call site on the game thread, and
   GSystemSettings.bAllowOneFrameThreadLag (0x13B0ED0+0x70 = 0x13B0F40, read only by the
   end-of-frame sync at 0x9E026F) forced to 0 while the fixed step is on, so rendering never trails
   the game. Measured: same-speed runs match exactly; fast-forward vs normal speed moved a call at
-  0xB79064 by a frame. Files: `rand=persite srand=persite threadlag=0` (3), `rand=persite` (2),
-  `facerand=1` (1 = faces apart only), none (0 = the game's one sequence); a replay uses its
-  file's mode. Measured with mode 3: appSRand's state matches across runs, normal speed vs
+  0xB79064 by a frame. Recordings say `rand=persite srand=persite threadlag=0` (not read back;
+  the modes for older recordings are gone). Measured: appSRand's state matches across runs, normal speed vs
   fast-forward matched to frame 14623, and recording vs replay differ only by calls shifting in
   time (0xC921E0, 0xC95266, 0xC9D283 by 12-125 frames). 0xC921E0 is NOT UnrealScript's FRand:
   it's in 0xC92040, a 5-argument C++ function called from 0xC954E0. Real time: replays drop
   fast-forward while `game::PlayerInConversation()` (pawn +0xA24 m_pPlayerMasterFSM -> +0x84
   state class StatePlayerMasterInDialog / InScriptedChoice; voice lines play in real time, and a
-  fast-forwarded replay lost Samuel's mission-ending choice) or the stats screen is open. Per-frame traces (with 3-level rand caller stacks;
-  appSRand callers marked S) go to
-  `traces\` after each reseed, only with [Research] WriteTraces=1 (off by default; replays only
-  need the rand hash, which is kept either way). Remove or compile out the trace code before a
-  public release. [Research] FixedStepFps, Seed, TraceSeconds, LockstepClock, FixedStepFollowsCap
+  fast-forwarded replay lost Samuel's mission-ending choice) or the stats screen is open. The per-frame trace
+  files used to find the drift are gone (devlog section 22); replays use the rand hash.
+  [Research] FixedStepFps, Seed, LockstepClock, FixedStepFollowsCap
   (the fixed step uses the engine's fps cap, so fps binds work; 1-1000 fps).
 - `src/dll/input_hook.cpp`: hooks the game viewport client's InputKey/InputAxis/InputChar
   (FViewportClient vtable slots 6/8/10) and UWindowsClient::Tick, where a replay injects each
   frame's events through the trampolines. It also hooks GetKeyState/GetAsyncKeyState/GetCursorPos
   (game thread only): a recording notes their answers, and a replay supplies them. A depth counter
-  makes only outermost calls count. `PhysicallyDown` reads through the trampoline. [Replay]
-  InputLog=1 = probe logging.
+  makes only outermost calls count. `PhysicallyDown` reads through the trampoline.
 - `src/dll/replay.cpp`: Idle / ArmedRecord / Recording / ArmedReplay / Replaying. Frame 0 = the
   first frame after a loading screen (determinism's load-end edge).
   - **Loading screens** (devlog section 19): a recording goes on through them, unless
@@ -246,7 +243,7 @@ live in `CLAUDE.local.md` (not committed).
     while the Pressed is handled; measured working).
   - **Rewind** (hotkey thread, `TickRewind`): stop, wait for idle, re-parse the file, arm it with a
     pause frame [Replay] RewindSeconds of game time back (per-frame fps from the file), and load
-    its save (older recordings without a save line: the quicksave). Replays with a pause frame (also the panel's "Fast-forward
+    its save. Replays with a pause frame (also the panel's "Fast-forward
     to frame") run `timectl::SetFastForward` until it, then `timectl::Pause`. Fast-forward also
     covers the quickload fade-out, until OnLoadStart or at most 10 s. Lines in .tasinputs can be
     any length (a frame after a pause had 11,593 chars of mouse-wheel events).
@@ -326,7 +323,7 @@ live in `CLAUDE.local.md` (not committed).
   m_TargetPoint +0x60 (destination), m_TargetingDisplayGroundPoint +0xD0 (ground below it).
   Aiming = m_bActive && mode 0, measured in-game. The indicator component's bAttached stays 0,
   so don't use it. Mode 3 = cooldown after a cancelled aim. m_OriginalActorLocation +0xB0
-  (when it's set is unverified; the trail logs its distance from the measured blink start).
+  (when it's set is unverified; not read any more).
   The blink logic itself is native: the .uc file only declares fields.
 - Loading screen: byte at binkw32.dll+0x312F4 (LiveSplit's load remover flag).
 - Mission and saves (measured, devlog section 12). DishonoredGameInfo ([exe+0xFDEB08] +0x24):

@@ -1,5 +1,6 @@
 #include "world_draw.h"
 
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -100,10 +101,22 @@ void Arrow(ImDrawList* draw, const Camera& cam, const Vec3& from, const Vec3& to
 void GroundCircle(ImDrawList* draw, const Camera& cam, const Vec3& center, float radius, ImU32 color,
                   float thickness) {
     constexpr int kSegments = 24;
+    // The polygon's corners on a circle of radius 1, worked out once (cos and sin aren't free,
+    // and many rings are drawn every frame).
+    struct Corner {
+        float x, y;
+    };
+    static const auto kCorners = [] {
+        std::array<Corner, kSegments + 1> corners{};
+        for (int i = 0; i <= kSegments; ++i) {
+            float angle = 2.0f * kPi * float(i) / float(kSegments);
+            corners[size_t(i)] = {std::cos(angle), std::sin(angle)};
+        }
+        return corners;
+    }();
     Vec3 previous{center.x + radius, center.y, center.z};
     for (int i = 1; i <= kSegments; ++i) {
-        float angle = 2.0f * kPi * float(i) / float(kSegments);
-        Vec3 next{center.x + radius * std::cos(angle), center.y + radius * std::sin(angle), center.z};
+        Vec3 next{center.x + radius * kCorners[size_t(i)].x, center.y + radius * kCorners[size_t(i)].y, center.z};
         Line(draw, cam, previous, next, color, thickness);
         previous = next;
     }

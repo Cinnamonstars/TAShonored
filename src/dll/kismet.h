@@ -38,7 +38,6 @@ bool Enabled(const MapChange& change);
 // MapChangeOf, after each actor scan, so remote events in every loaded level are known.
 void AddRoots(const std::vector<uintptr_t>& actors);
 
-void LogSummary();  // after a load's first scan: what was found, and how long it took
-void Reset();       // a load: every object is new
+void Reset();  // a load: every object is new
 
 }  // namespace tas::kismet
