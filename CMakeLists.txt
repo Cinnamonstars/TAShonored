@@ -78,6 +78,9 @@ add_library(TAShonored SHARED
     src/dll/determinism.cpp
     src/dll/input_hook.cpp
     src/dll/replay.cpp
+    src/dll/replay_file.cpp
+    src/dll/replay_player.cpp
+    src/dll/replay_recorder.cpp
     src/dll/keynames.cpp
     src/dll/tasinputs_edit.cpp)
 target_link_libraries(TAShonored PRIVATE imgui minhook d3d9)

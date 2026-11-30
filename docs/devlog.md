@@ -1385,3 +1385,22 @@ code that read them could go too:
 
 New: **Settings > Practice > Blink aim indicator** turns off the ring and line drawn at the
 blink target while you aim ([Panel] ShowBlinkAim). The Practice tab's aim line stays.
+
+**`replay.cpp` split in four.** At 2,100 lines it held four jobs. Now:
+
+| File | Job |
+| --- | --- |
+| `replay.cpp` | the mode, requests from the panel and hotkeys, loading a save, rewind, the hooks' entry points |
+| `replay_file.cpp` | reading `.tasinputs` files, the recordings list |
+| `replay_recorder.cpp` | writing them: your recording, or a replay's own shadow file |
+| `replay_player.cpp` | playing back: handing over input, sync checks, loading screens, take over |
+
+They share `replay_internal.h`. Its names are in the namespace `tas::replay::detail`, a C++
+convention for "implementation details": the rest of TAShonored still only includes `replay.h`.
+A variable used by more than one file is declared there with `extern` ("defined in another
+file"), and defined once in the file that owns it. Where one file only needed to *do* something
+to another's state, it got a small function instead: the player calls `OpenShadow()` and
+`BranchShadow()` rather than writing the recorder's file variables itself.
+
+The code was moved by a script, cut at marker lines, not retyped. A sorted comparison of every
+line before and after showed only the intended changes at the joins.

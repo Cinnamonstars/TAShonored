@@ -190,7 +190,17 @@ live in `CLAUDE.local.md` (not committed).
   frame's events through the trampolines. It also hooks GetKeyState/GetAsyncKeyState/GetCursorPos
   (game thread only): a recording notes their answers, and a replay supplies them. A depth counter
   makes only outermost calls count. `PhysicallyDown` reads through the trampoline.
-- `src/dll/replay.cpp`: Idle / ArmedRecord / Recording / ArmedReplay / Replaying. Frame 0 = the
+- Input recording and replay, four files sharing `replay_internal.h` (namespace
+  `tas::replay::detail`; the rest of TAShonored only uses `replay.h`):
+  - `src/dll/replay.cpp`: the mode, the panel's and hotkeys' requests, loading a save
+    (`SendLoad`, `PrepareSave`), rewind and the mission-start recording, and the hooks' entry
+    points (OnLoadStart/End, OnFrame, OnClientTick, HandleRealEvent);
+  - `src/dll/replay_file.cpp`: parsing `.tasinputs` (`LoadRecording`) and the recordings list;
+  - `src/dll/replay_recorder.cpp`: writing them (a recording, or a replay's shadow file), the start
+    save;
+  - `src/dll/replay_player.cpp`: playing back, sync checks, loading screens, take over, held keys.
+
+  Idle / ArmedRecord / Recording / ArmedReplay / Replaying. Frame 0 = the
   first frame after a loading screen (determinism's load-end edge).
   - **Loading screens** (devlog section 19): a recording goes on through them, unless
     `[Replay] ThroughLoads` is 0 (the TAS tab checkbox). Then it ends at the next one.
