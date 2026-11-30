@@ -1478,3 +1478,39 @@ shows (`HiddenGame` cleared) disappears from the overlay, since it's a visible m
 
 One oddity left: this wall's `BlockNonZeroExtent` reads false, which in UE3 should let a player's
 collision cylinder through, yet the player stands on it. Not filtered on.
+
+## 24. Invisible walls as solid blocks
+
+Blocking volumes and hidden collision meshes (section 23) are now drawn as see-through solid
+blocks instead of wireframes. Triggers and the other volumes stay wireframes.
+
+**No depth test.** The game draws its 3D scene with a depth buffer: for each pixel it remembers
+how far away the nearest surface is, so a wall hides what's behind it. The overlay is drawn by
+ImGui afterwards, flat on top of the finished picture, without that information. So a block can't
+hide behind a building: it's drawn over everything. That's why the faces are see-through (alpha
+90 of 255, less when the wall's collision is off), like the wireframes were visible through walls.
+
+**From edges to faces.** A volume's hull is stored as triangles. Triangles in the same plane (same
+normal, same distance from the origin) are merged into one face, and its corners are sorted by
+their angle around the face's middle, so they go around it in order. A box's 6 faces come from
+its 8 corners directly. Each face's *normal* (the direction it faces) is turned to point away from
+the middle of its piece: outward.
+
+**Only the faces facing you (back-face culling).** Drawing all 6 faces of a see-through box would
+cover its middle twice (front and back face) and make it look patchy. A face faces the camera when
+its outward normal points toward the camera: the dot product of the normal and the direction to
+the camera is positive. For a convex shape, those front faces cover its outline exactly once. When
+the camera is inside a piece, no face points toward it, and then all its faces are drawn, since
+they surround you.
+
+**Shading.** With one flat color, a block's faces would blend into one shape with no depth. Each
+face's color is scaled by how much it faces a light coming from above (the dot product of its
+normal and the light direction): tops are brightest, sides darker, undersides darkest (55%).
+
+**Cutting a polygon at the camera.** A point behind the camera can't be projected. Lines were
+already cut where they pass behind it (the near plane, 5 units in front). For a filled face,
+`world::Polygon` walks its edges: it keeps each corner in front of the plane, and where an edge
+crosses the plane it adds a corner at the crossing (Sutherland-Hodgman clipping, with one plane).
+What's left is still a convex polygon, which ImGui fills. ImGui's smooth (anti-aliased) fill wants
+the corners clockwise on screen. The sign of the polygon's area (the shoelace formula) says which
+way they go, and they're reversed if needed.

@@ -1,8 +1,10 @@
 #include "world_draw.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <utility>
+#include <vector>
 
 namespace tas::world {
 namespace {
@@ -69,6 +71,38 @@ void Line(ImDrawList* draw, const Camera& cam, const Vec3& a, const Vec3& b, ImU
     if (depthB < kNearPlane) pb = Lerp(b, a, (kNearPlane - depthB) / (depthA - depthB));
     ImVec2 sa, sb;
     if (Project(cam, pa, sa) && Project(cam, pb, sb)) draw->AddLine(sa, sb, color, thickness);
+}
+
+void Polygon(ImDrawList* draw, const Camera& cam, const Vec3* points, size_t count, ImU32 color) {
+    if (!cam.valid || count < 3) return;
+    // Cut off the part behind the near plane (Sutherland-Hodgman clipping, with one plane): walk
+    // the edges, keep each corner in front of it, and add a corner where an edge crosses it.
+    // Corners are projected straight away (one exactly on the plane would fail Project's check).
+    auto toScreen = [&](const Vec3& p, float depth) {
+        Vec3 d = Sub(p, cam.location);
+        return ToScreen(cam, depth, Dot(d, cam.right), Dot(d, cam.up));
+    };
+    std::vector<ImVec2> screen;
+    for (size_t i = 0; i < count; ++i) {
+        const Vec3& a = points[i];
+        const Vec3& b = points[(i + 1) % count];
+        float depthA = Dot(Sub(a, cam.location), cam.forward), depthB = Dot(Sub(b, cam.location), cam.forward);
+        if (depthA >= kNearPlane) screen.push_back(toScreen(a, depthA));
+        if ((depthA >= kNearPlane) != (depthB >= kNearPlane)) {
+            screen.push_back(toScreen(Lerp(a, b, (kNearPlane - depthA) / (depthB - depthA)), kNearPlane));
+        }
+    }
+    if (screen.size() < 3) return;
+    // ImGui's anti-aliased fill wants the corners in clockwise screen order (as in Arrow): a
+    // positive signed area (the shoelace formula).
+    float area = 0.0f;
+    for (size_t i = 0; i < screen.size(); ++i) {
+        const ImVec2& a = screen[i];
+        const ImVec2& b = screen[(i + 1) % screen.size()];
+        area += a.x * b.y - b.x * a.y;
+    }
+    if (area < 0.0f) std::reverse(screen.begin(), screen.end());
+    draw->AddConvexPolyFilled(screen.data(), int(screen.size()), color);
 }
 
 void Arrow(ImDrawList* draw, const Camera& cam, const Vec3& from, const Vec3& to, ImU32 color, float thickness,

@@ -29,6 +29,10 @@ bool Project(const Camera& cam, const game::Vec3& point, ImVec2& out);
 void Line(ImDrawList* draw, const Camera& cam, const game::Vec3& a, const game::Vec3& b, ImU32 color,
           float thickness);
 
+// A filled flat 3D polygon (convex, corners in order around it), cut where it passes behind the
+// camera. There's no depth test: it's drawn over everything, so give it a see-through color.
+void Polygon(ImDrawList* draw, const Camera& cam, const game::Vec3* points, size_t count, ImU32 color);
+
 // A 3D line from `from` to `to` with a filled head at `to`. The head is `headLength` world
 // units long (it shrinks with distance, like everything else in the world).
 void Arrow(ImDrawList* draw, const Camera& cam, const game::Vec3& from, const game::Vec3& to, ImU32 color,

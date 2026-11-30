@@ -75,8 +75,15 @@ enum class Kind : uint8_t {
     CollisionMesh
 };
 
+// A flat face of a convex piece of a shape, for drawing it solid.
+struct Face {
+    std::vector<Vec3> points;  // its corners, in order around it (world space)
+    Vec3 normal{};             // pointing out of the piece
+};
+
 struct Shape {
     std::vector<std::pair<Vec3, Vec3>> edges;  // world space (volumes)
+    std::vector<std::vector<Face>> pieces;     // the same shape as faces, per convex piece
     bool cylinder = false;                     // triggers: drawn from these
     float cylinderRadius = 0.f, cylinderHalfHeight = 0.f;
     Vec3 center{};
@@ -259,9 +266,45 @@ Vec3 Transform(const float m[16], const Vec3& v) {
             v.x * m[2] + v.y * m[6] + v.z * m[10] + m[14]};
 }
 
-// The 12 edges of a box from its 8 corners (corner i has bit 0 = +x side, bit 1 = +y, bit 2 = +z):
-// each corner joins the corners that differ in one bit.
-void CornerEdges(const Vec3 (&c)[8], Shape& out) {
+// Adds a face to a convex piece from its corners in any order: they're sorted by angle around
+// the face's middle, and the normal is turned away from `inside` (a point inside the piece).
+void AddFace(std::vector<Vec3> points, const Vec3& inside, std::vector<Face>& piece) {
+    if (points.size() < 3) return;
+    Vec3 middle{};
+    for (const Vec3& p : points) middle = Add(middle, p);
+    float n = float(points.size());
+    middle = {middle.x / n, middle.y / n, middle.z / n};
+    Vec3 normal{};
+    for (size_t i = 1; i + 1 < points.size() && Dot(normal, normal) < 0.5f; ++i) {
+        normal = Normalized(Cross(Sub(points[i], points[0]), Sub(points[i + 1], points[0])));
+    }
+    if (Dot(normal, normal) < 0.5f) return;  // all in a line: no face
+    if (Dot(normal, Sub(middle, inside)) < 0.f) normal = {-normal.x, -normal.y, -normal.z};
+    // Two directions in the face's plane, to measure each corner's angle around the middle.
+    Vec3 axisX = Normalized(Sub(points[0], middle)), axisY = Cross(normal, axisX);
+    auto angle = [&](const Vec3& p) { return std::atan2(Dot(Sub(p, middle), axisY), Dot(Sub(p, middle), axisX)); };
+    std::sort(points.begin(), points.end(), [&](const Vec3& a, const Vec3& b) { return angle(a) < angle(b); });
+    piece.push_back({std::move(points), normal});
+}
+
+// A box from its 8 corners (corner i has bit 0 = +x side, bit 1 = +y, bit 2 = +z): its 12 edges
+// (each corner joins the corners that differ in one bit) and its 6 faces (the 4 corners that
+// agree in one bit).
+void AddBox(const Vec3 (&c)[8], Shape& out) {
+    Vec3 inside{};
+    for (const Vec3& corner : c) inside = Add(inside, corner);
+    inside = {inside.x / 8.f, inside.y / 8.f, inside.z / 8.f};
+    std::vector<Face> piece;
+    for (int bit : {1, 2, 4}) {
+        for (int side : {0, bit}) {
+            std::vector<Vec3> face;
+            for (int i = 0; i < 8; ++i) {
+                if ((i & bit) == side) face.push_back(c[i]);
+            }
+            AddFace(std::move(face), inside, piece);
+        }
+    }
+    out.pieces.push_back(std::move(piece));
     for (int i = 0; i < 8; ++i) {
         for (int bit : {1, 2, 4}) {
             if (!(i & bit)) out.edges.push_back({c[i], c[i | bit]});
@@ -269,14 +312,14 @@ void CornerEdges(const Vec3 (&c)[8], Shape& out) {
     }
 }
 
-// The 12 edges of the box the engine keeps around the component (axis-aligned, world space).
+// The box the engine keeps around the component (axis-aligned, world space).
 void BoxEdges(const Vec3& origin, const Vec3& extent, Shape& out) {
     Vec3 c[8];
     for (int i = 0; i < 8; ++i) {
         c[i] = {origin.x + (i & 1 ? extent.x : -extent.x), origin.y + (i & 2 ? extent.y : -extent.y),
                 origin.z + (i & 4 ? extent.z : -extent.z)};
     }
-    CornerEdges(c, out);
+    AddBox(c, out);
 }
 
 // A box given in a mesh's own space: half sizes `half` around the origin of `boxToMesh` (which can
@@ -287,7 +330,7 @@ void MeshBoxEdges(const float boxToMesh[16], const Vec3& half, const float meshT
         Vec3 corner{i & 1 ? half.x : -half.x, i & 2 ? half.y : -half.y, i & 4 ? half.z : -half.z};
         c[i] = Transform(meshToWorld, Transform(boxToMesh, corner));
     }
-    CornerEdges(c, out);
+    AddBox(c, out);
 }
 
 // A hidden mesh's shape. Its collision is in the mesh's own coordinates; the component's
@@ -364,10 +407,27 @@ bool HullEdges(uintptr_t component, const Vec3& boundsOrigin, const Vec3& bounds
             bool flat = false;  // the two triangles lie in one plane
         };
         std::map<uint64_t, EdgeSides> edges;
+        // The faces: triangles in one plane (same normal, same distance from the origin) make one.
+        struct Plane {
+            Vec3 normal{};
+            float distance = 0.f;
+            std::vector<int32_t> corners;
+        };
+        std::vector<Plane> planes;
         for (int32_t t = 0; t < indexCount; t += 3) {
             int32_t i[3] = {indices[t], indices[t + 1], indices[t + 2]};
             if (std::min({i[0], i[1], i[2]}) < 0 || std::max({i[0], i[1], i[2]}) >= vertexCount) return false;
             Vec3 normal = Normalized(Cross(Sub(vertices[i[1]], vertices[i[0]]), Sub(vertices[i[2]], vertices[i[0]])));
+            float distance = Dot(normal, vertices[i[0]]);
+            auto plane = std::find_if(planes.begin(), planes.end(), [&](const Plane& p) {
+                return Dot(p.normal, normal) > 0.999f && std::fabs(p.distance - distance) < 1.0f;
+            });
+            if (plane == planes.end()) plane = planes.insert(planes.end(), Plane{normal, distance, {}});
+            for (int32_t corner : i) {
+                if (std::find(plane->corners.begin(), plane->corners.end(), corner) == plane->corners.end()) {
+                    plane->corners.push_back(corner);
+                }
+            }
             for (int k = 0; k < 3; ++k) {
                 uint32_t a = uint32_t(i[k]), b = uint32_t(i[(k + 1) % 3]);
                 EdgeSides& side = edges[(uint64_t(std::min(a, b)) << 32) | std::max(a, b)];
@@ -380,6 +440,16 @@ bool HullEdges(uintptr_t component, const Vec3& boundsOrigin, const Vec3& bounds
             if (side.count == 2 && side.flat) continue;
             out.edges.push_back({vertices[key >> 32], vertices[key & 0xFFFFFFFF]});
         }
+        Vec3 inside{};  // the average corner: inside a convex piece
+        for (const Vec3& v : vertices) inside = Add(inside, v);
+        inside = {inside.x / float(vertexCount), inside.y / float(vertexCount), inside.z / float(vertexCount)};
+        std::vector<Face> piece;
+        for (const Plane& plane : planes) {
+            std::vector<Vec3> points;
+            for (int32_t corner : plane.corners) points.push_back(vertices[size_t(corner)]);
+            AddFace(std::move(points), inside, piece);
+        }
+        out.pieces.push_back(std::move(piece));
     }
     // The hull's box must match the engine's (allowing a little slack).
     Vec3 boundsLow = Sub(boundsOrigin, boundsExtent), boundsHigh = Add(boundsOrigin, boundsExtent);
@@ -396,6 +466,7 @@ bool HullEdges(uintptr_t component, const Vec3& boundsOrigin, const Vec3& bounds
         }
         g_loggedMismatch = true;
         out.edges.clear();
+        out.pieces.clear();
         return false;
     }
     return true;
@@ -535,6 +606,27 @@ ImU32 ColorOf(Kind kind, uint32_t volumeFlags) {
     }
 }
 
+// Draws a shape as a see-through solid: its faces filled, darker the more they face away from a
+// light above, so the block reads as a block. Of each convex piece only the faces turned toward
+// the camera are drawn, so every spot is covered once. From inside a piece none are turned
+// toward it, and all of its faces are drawn (they're all around you).
+void DrawSolid(ImDrawList* draw, const world::Camera& cam, const Shape& s, ImU32 color) {
+    static const Vec3 kLight = Normalized({0.35f, 0.25f, 0.9f});
+    auto facesCamera = [&](const Face& f) { return Dot(f.normal, Sub(cam.location, f.points[0])) > 0.f; };
+    float alpha = float((color >> IM_COL32_A_SHIFT) & 0xFF) * (90.f / 255.f);  // 90 at full, less when faint
+    for (const std::vector<Face>& piece : s.pieces) {
+        bool outside = std::any_of(piece.begin(), piece.end(), facesCamera);
+        for (const Face& f : piece) {
+            if (outside && !facesCamera(f)) continue;
+            float shade = 0.55f + 0.45f * std::max(0.f, Dot(f.normal, kLight));
+            auto channel = [&](int shift) { return ImU32(float((color >> shift) & 0xFF) * shade) << shift; };
+            ImU32 faceColor = channel(IM_COL32_R_SHIFT) | channel(IM_COL32_G_SHIFT) | channel(IM_COL32_B_SHIFT) |
+                              (ImU32(alpha) << IM_COL32_A_SHIFT);
+            world::Polygon(draw, cam, f.points.data(), f.points.size(), faceColor);
+        }
+    }
+}
+
 void DrawCylinder(ImDrawList* draw, const world::Camera& cam, const Shape& s, ImU32 color) {
     Vec3 bottom{s.center.x, s.center.y, s.center.z - s.cylinderHalfHeight};
     Vec3 top{s.center.x, s.center.y, s.center.z + s.cylinderHalfHeight};
@@ -610,6 +702,8 @@ void Draw(ImDrawList* draw, const world::Camera& cam, const Vec3& viewer) {
             if (onScreen) draw->AddCircleFilled(screen, 5.0f, color);
         } else if (v.shape.cylinder) {
             DrawCylinder(draw, cam, v.shape, color);
+        } else if (v.kind == Kind::Blocking || v.kind == Kind::CollisionMesh) {
+            DrawSolid(draw, cam, v.shape, color);  // invisible walls: solid blocks
         } else {
             for (const auto& [a, b] : v.shape.edges) world::Line(draw, cam, a, b, color, 1.5f);
         }

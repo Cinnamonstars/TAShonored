@@ -16,7 +16,8 @@
 // Disabled ones (no collision, or switched off) are drawn faint. Devlog section 14.
 //
 // Invisible walls can also be static meshes that are hidden in game but still block (devlog
-// section 23). Those are drawn as their collision boxes, in their own category.
+// section 23). Those are drawn as their collision boxes, in their own category. Both kinds of
+// invisible wall are drawn as see-through solid blocks rather than wireframes (devlog section 24).
 //
 // Triggers whose Kismet events lead to a map change are magenta and labeled with the map, and so
 // are interactables (doors, boats) whose "used" event does, as a ring (kismet.h, devlog section 16).

@@ -64,7 +64,7 @@ live in `CLAUDE.local.md` (not committed).
   seconds, take over at end, fixed step fps/follow cap/lockstep/seed, click button, blink aim
   indicator.
 - `src/dll/world_draw.cpp`: projection from the camera POV (FRotationMatrix axes, horizontal FOV),
-  near-plane clipping, ground circles.
+  near-plane clipping (lines, and filled convex polygons), ground circles.
 - `src/dll/trail.cpp`: render-thread-only. An attempt is a whole mission run (60 Hz, up to
   30 min). Each point is tagged with its map, and runs are stretches in one map. Run time is game
   time and stops during loading screens.
@@ -132,7 +132,10 @@ live in `CLAUDE.local.md` (not committed).
   disabled). Optional hidden collision meshes (devlog section 23): invisible walls can be static
   meshes, components of a StaticMeshCollectionActor (cooking merges static meshes into those);
   kept per component when HiddenGame + BlockActors, drawn as the mesh's BodySetup box elements
-  (else its bounds) through the component's LocalToWorld. Settings [Pickups], [Triggers].
+  (else its bounds) through the component's LocalToWorld. Blocking volumes and hidden meshes
+  (invisible walls) are drawn as see-through solid blocks: faces per convex piece (triangles in
+  one plane merged), only those facing the camera (all from inside), shaded by a light from
+  above; no depth test, it's an overlay (devlog section 24). Settings [Pickups], [Triggers].
 - `src/dll/kismet.cpp`: does an actor's Kismet lead to a map change (devlog section 16; render
   thread, called from triggers.cpp's scan).
   - It follows Actor.GeneratedEvents through SequenceOp.OutputLinks, memoized per op.
